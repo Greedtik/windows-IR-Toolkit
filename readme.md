@@ -1,4 +1,4 @@
-# 🛡️ Windows Server Incident Response Toolkit (`Win-IR-Toolkit.ps1`)
+# 🛡️ Windows Server Incident Response Toolkit (`win-IR-Toolkit.ps1`)
 
 ![Version](https://img.shields.io/badge/Version-1.3.3-blue)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20Server%202012R2--2025-0078D6)
@@ -51,10 +51,10 @@
 เปิด **PowerShell (Run as Administrator)** บนเครื่องเป้าหมายแล้วรันคำสั่ง:
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "[https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/Win-IR-Toolkit.ps1](https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/Win-IR-Toolkit.ps1)" | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "[https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/win-IR-Toolkit.ps1](https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/win-IR-Toolkit.ps1)" | iex
 ```
 
-*(กรณีทำงานในเครือข่ายปิด หรือต้องใช้ไฟล์ Offline สามารถดาวน์โหลด `Win-IR-Toolkit.ps1` ไปวางไว้ชั่วคราวแล้วรันด้วย `powershell -ExecutionPolicy Bypass -File .\Win-IR-Toolkit.ps1`)*
+*(กรณีทำงานในเครือข่ายปิด หรือต้องใช้ไฟล์ Offline สามารถดาวน์โหลด `win-IR-Toolkit.ps1` ไปวางไว้ชั่วคราวแล้วรันด้วย `powershell -ExecutionPolicy Bypass -File .\win-IR-Toolkit.ps1`)*
 
 ---
 
