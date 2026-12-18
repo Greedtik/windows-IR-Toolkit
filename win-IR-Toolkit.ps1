@@ -1,19 +1,19 @@
 <#
 .SYNOPSIS
-    All-in-One Windows Server Incident Response, Multi-Service IP Audit & Action-Logged Remediation Toolkit (v1.3.3)
+    All-in-One Windows Server Incident Response, Multi-Service IP Audit & Action-Logged Remediation Toolkit (v1.4.0)
 .DESCRIPTION
     Interactive CLI menu combining:
-      [1] Universal Forensics Scan   (Clean UTF-8 report, VirtIO/OSBinary-aware procs, RCE chains, drivers, dynamic IIS webshells)
+      [1] Universal Forensics Scan   (Clean UTF-8 report, BYOVD/OSBinary-aware, RCE chains, dynamic IIS webshells)
       [2] Multi-Service Inbound Audit (Clean UTF-8 report + BOM-free vFW Blocklist export across RDP/SMB/IIS/Apache/MSSQL/FTP/SSH)
-      [3] Surgical Malware Clean      (Online-safe known malware wipe, decoy-lock, Defender fix + Interactive unknown prompt)
-      [4] Post-Remediation Audit      (10-point PASS/WARN check + Clean UTF-8 Client Incident Report Summary)
+      [3] Surgical Malware Clean      (Online-safe wipe, BYOVD/RunKey/IFEO fix, MpCmdRun -WdEnable, post-start Exclusion wipe)
+      [4] Post-Remediation Audit      (10-Point PASS/WARN check incl. BYOVD, RTP, root exclusions + Client RCA Summary)
       [5] Purge Local Report Folder   (Zero-footprint cleanup of C:\Incident_Reports)
     GitHub One-Liner:
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "<RAW_URL>" | iex
 #>
 
 $ErrorActionPreference = "SilentlyContinue"
-$Version        = "1.3.3"
+$Version        = "1.4.0"
 $ReportDir      = "C:\Incident_Reports"
 $SessionStamp   = Get-Date -Format "yyyyMMdd_HHmmss"
 $ActionLogFile  = "$ReportDir\Incident_Action_Log_$($env:COMPUTERNAME)_$SessionStamp.txt"
@@ -88,6 +88,22 @@ function Test-IsTrustedBinary {
     return ($sig.Status -eq "Valid" -or $sig.IsOSBinary -eq $true)
 }
 
+# Helper: Locate active Defender MpCmdRun.exe / MsMpEng.exe (Platform folder first, then Program Files)
+function Get-DefenderBinaryPath {
+    param([ValidateSet("MpCmdRun.exe", "MsMpEng.exe")][string]$BinaryName)
+    $platRoot = "C:\ProgramData\Microsoft\Windows Defender\Platform"
+    if (Test-Path $platRoot) {
+        $latest = Get-ChildItem -Path $platRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+        if ($latest) {
+            $candidate = Join-Path $latest.FullName $BinaryName
+            if (Test-Path $candidate) { return $candidate }
+        }
+    }
+    $fallback = Join-Path "$env:ProgramFiles\Windows Defender" $BinaryName
+    if (Test-Path $fallback) { return $fallback }
+    return $null
+}
+
 # Helper: Discover all IIS Website Physical Paths dynamically
 function Get-AllWebRoots {
     $roots = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
@@ -100,6 +116,86 @@ function Get-AllWebRoots {
         }
     } catch {}
     return @($roots)
+}
+
+# Helper: Detect suspicious services (shared by Mode 1, Mode 3, Mode 4)
+function Get-SuspiciousServices {
+    $defenderPlatformRegex = "\\ProgramData\\Microsoft\\Windows Defender\\Platform\\"
+    return @(Get-CimInstance Win32_Service | Where-Object {
+        $p = $_.PathName
+        if (-not $p) { return $false }
+        if ($p -match $defenderPlatformRegex) { return $false }
+        $isFakeSvchost = ($p -match "svchost\.exe" -and $p -notmatch "\\Windows\\(System32|SysWOW64)\\svchost\.exe")
+        $isBadPath     = ($p -match "203\.154\.58\.|\\Windows\\Temp\\|\\ProgramData\\\.|\\ProgramData\\win|\\ProgramData\\MyDaemon|\\ProgramData\\Microsoft\\Device Stage\\|\\ProgramData\\Microsoft\\EdgeUpdate\\|msedgewebview2|conhoz|lsma22|upsupx3|wmia\.bat|iis2shell")
+        $_.Name -in @("MicrosoftEdgeWebView2Broker", "sysdshost") -or $isFakeSvchost -or $isBadPath
+    })
+}
+
+# Helper: Detect BYOVD / suspicious kernel drivers (signed or unsigned from Temp/ProgramData/Public)
+function Get-SuspiciousKernelDrivers {
+    $byovdPathRegex = "\\Windows\\Temp\\|\\ProgramData\\|\\Users\\Public\\|\\PerfLogs\\"
+    return @(Get-CimInstance Win32_SystemDriver | Where-Object { $_.PathName } | ForEach-Object {
+        $drvPath = $_.PathName -replace "^\\\?\?\\", "" -replace "^\\SystemRoot\\", "$env:SystemRoot\"
+        $isByovdPath = ($drvPath -match $byovdPathRegex)
+        $isRunning   = ($_.State -eq "Running")
+        if ($isByovdPath -or ($isRunning -and (Test-Path $drvPath) -and (-not (Test-IsTrustedBinary -FilePath $drvPath)))) {
+            $dsig = if (Test-Path $drvPath) { Get-AuthenticodeSignature $drvPath } else { $null }
+            $subj = if ($dsig -and $dsig.SignerCertificate) { $dsig.SignerCertificate.Subject } else { "Unsigned/Missing" }
+            [PSCustomObject]@{
+                DriverName = $_.Name
+                State      = $_.State
+                StartMode  = $_.StartMode
+                Path       = $drvPath
+                Reason     = if ($isByovdPath) { "BYOVD-StagingPath" } else { "UnsignedDriver" }
+                SigStatus  = if ($dsig) { $dsig.Status } else { "Missing" }
+                Signer     = $subj
+            }
+        }
+    })
+}
+
+# Helper: Detect suspicious Registry Run/RunOnce keys across HKLM, WOW6432Node, HKCU
+function Get-SuspiciousRunKeys {
+    $runPaths = @(
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce"
+    )
+    $hits = New-Object System.Collections.Generic.List[PSObject]
+    foreach ($rp in $runPaths) {
+        if (-not (Test-Path $rp)) { continue }
+        $props = Get-ItemProperty -Path $rp
+        if ($props) {
+            $props.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS" } | ForEach-Object {
+                $valNorm = ($_.Value -as [string]) -replace "/", "\"
+                if ($valNorm -notmatch "\\ProgramData\\Microsoft\\Windows Defender\\" -and
+                    $valNorm -match "ProgramData|Windows\\Temp|powershell|cmd\.exe|iis2shell|203\.154|w6b85|winhost|agent\.exe|conhoz|upsupx3") {
+                    $hits.Add([PSCustomObject]@{
+                        RegPath    = $rp
+                        Name       = $_.Name
+                        RawValue   = $_.Value
+                        Normalized = $valNorm
+                    })
+                }
+            }
+        }
+    }
+    return @($hits)
+}
+
+# Helper: Detect rogue Scheduled Tasks (shared by Mode 3 & Mode 4)
+function Get-SuspiciousScheduledTasks {
+    return @(Get-ScheduledTask | Where-Object {
+        $actions = (($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join " ") -replace "/", "\"
+        if ($actions -match "\\ProgramData\\Microsoft\\Windows Defender\\") { return $false }
+        $isKnownRogue = ($_.TaskName -match "^(Mysa1|ok|oka|MyTaska|msedgewebview|SqlDataProtection|Microsoft Edge Update Service)$") -or
+                        ($_.TaskName -match "^MicrosoftEdgeUpdateTask[0-9a-fA-F]{4}$")
+        $isRogueAction = ($actions -match "203\.154\.58\.|ProgramData\\\.|ProgramData\\win|ProgramData\\MyDaemon|ProgramData\\Microsoft\\EdgeUpdate\\|ProgramData\\Microsoft\\Device Stage\\|\\Windows\\Temp\\|item\.dat|ok\.dat|DataWatch\.ps1|conhoz|lsma22|wmia\.bat|iis2shell")
+        $isKnownRogue -or $isRogueAction
+    })
 }
 
 # ==============================================================================
@@ -128,18 +224,23 @@ function Invoke-ForensicsScan {
     $procMap  = @{}
     foreach ($ap in $allProcs) { $procMap[$ap.ProcessId] = $ap }
 
-    # [1/9] Global Unsigned Processes & Suspicious CommandLines
+    # [1/9] Global Unsigned Processes & Suspicious CommandLines (IIS AppPool Temp Config FP-Safe)
     Write-ScanStep "1/9 (11%)" "Scanning All Running Processes (Unsigned Binaries & Obfuscated Commands)..."
     $suspiciousPathRegex = "\\ProgramData\\|\\Temp\\|\\Users\\Public\\|\\PerfLogs\\|\\Windows\\Debug\\|\\Windows\\inf\\|\\Windows\\Fonts\\|\\AppData\\Roaming\\"
-    $procSignatures      = "xmrig|mshv|miner|agent\.exe|logon32|nxc\.exe|potato|mimikatz|cobalt|beacon|msedgewebview2|pythonw|conhoz|upsupx3|lsma22"
+    $procSignatures      = "xmrig|mshv|miner|agent\.exe|logon32|nxc\.exe|potato|mimikatz|cobalt|beacon|msedgewebview2|pythonw|conhoz|upsupx3|lsma22|WinMsSvc|iis2shell"
 
     $procFindings = foreach ($p in $allProcs) {
         if ($p.ProcessId -eq $PID -or $p.ProcessId -le 4) { continue }
+        # Whitelist legitimate Defender platform binaries
+        if ($p.ExecutablePath -match "\\ProgramData\\Microsoft\\Windows Defender\\Platform\\") { continue }
+
         $isTrusted  = Test-IsTrustedBinary -FilePath $p.ExecutablePath
         $sigStatus  = if ($isTrusted) { "Trusted/OSBinary" } else { "Unsigned/Untrusted" }
+        # Strip benign IIS AppPool temp config path before checking CommandLine
+        $cleanCmd   = ($p.CommandLine -as [string]) -replace '-h\s+"[^"]*\\inetpub\\temp\\apppools\\[^"]*"', ''
         $isBadMatch = ($p.Name -match $procSignatures) -or
                       ($p.ExecutablePath -match $suspiciousPathRegex) -or
-                      ($p.CommandLine -match "$suspiciousPathRegex|-enc|-EncodedCommand|FromBase64String|DownloadString|IEX|Invoke-Expression|item\.dat|ok\.dat|watchdog|203\.154\.58\.")
+                      ($cleanCmd -match "$suspiciousPathRegex|-enc|-EncodedCommand|FromBase64String|DownloadString|IEX|Invoke-Expression|item\.dat|ok\.dat|watchdog|203\.154\.58\.")
 
         if ((-not $isTrusted) -or $isBadMatch) {
             $parent = $procMap[$p.ParentProcessId]
@@ -194,11 +295,14 @@ function Invoke-ForensicsScan {
     }
     $connItems | Add-FormattedBlock -Builder $sb -AsTable
 
-    # [4/9] Non-Standard Windows Services
+    # [4/9] Non-Standard Windows Services (Excludes Defender Platform)
     Write-ScanStep "4/9 (44%)" "Scanning Windows Services for Anomalies..."
     $badSvcs = Get-CimInstance Win32_Service | Where-Object {
-        $_.PathName -match "$suspiciousPathRegex|powershell|cmd\.exe|mshta|rundll32|msedgewebview2|-enc" -or
-        ($_.PathName -and $_.PathName -notmatch "\\Windows\\|\\Program Files")
+        $_.PathName -and $_.PathName -notmatch "\\ProgramData\\Microsoft\\Windows Defender\\Platform\\" -and (
+            $_.PathName -match "$suspiciousPathRegex|powershell|cmd\.exe|mshta|rundll32|msedgewebview2|-enc" -or
+            $_.PathName -notmatch "\\Windows\\|\\Program Files" -or
+            ($_.PathName -match "svchost\.exe" -and $_.PathName -notmatch "\\Windows\\(System32|SysWOW64)\\svchost\.exe")
+        )
     } | ForEach-Object {
         $script:FindingsList.Add("Anomalous Service: $($_.Name) -> $($_.PathName)")
         Write-ActionLog "FINDING" "Anomalous Service: $($_.Name) ($($_.PathName))"
@@ -206,16 +310,22 @@ function Invoke-ForensicsScan {
     }
     $badSvcs | Add-FormattedBlock -Builder $sb
 
-    # [5/9] 3rd-Party & Unsigned Kernel Drivers
-    Write-ScanStep "5/9 (55%)" "Auditing Running Non-Microsoft / Unsigned Kernel Drivers..."
+    # [5/9] 3rd-Party, Unsigned & BYOVD Kernel Drivers
+    Write-ScanStep "5/9 (55%)" "Auditing Running Non-Microsoft, Unsigned & BYOVD Kernel Drivers..."
     $drvItems = Get-CimInstance Win32_SystemDriver | Where-Object { $_.State -eq "Running" -and $_.PathName } | ForEach-Object {
         $drvPath = $_.PathName -replace "^\\\?\?\\", "" -replace "^\\SystemRoot\\", "$env:SystemRoot\"
         if (Test-Path $drvPath) {
             $dsig = Get-AuthenticodeSignature $drvPath
             $subj = if ($dsig.SignerCertificate) { $dsig.SignerCertificate.Subject } else { "Unsigned" }
-            if ((-not (Test-IsTrustedBinary -FilePath $drvPath)) -or $subj -notmatch "Microsoft|Red Hat|QEMU|VMware") {
+            $isByovd = ($drvPath -match "\\Windows\\Temp\\|\\ProgramData\\|\\Users\\Public\\|\\PerfLogs\\")
+            if ($isByovd) {
+                $script:FindingsList.Add("BYOVD Kernel Driver: $($_.Name) -> $drvPath (Signer: $subj)")
+                Write-ActionLog "FINDING" "BYOVD Kernel Driver: $($_.Name) Path=$drvPath Signer=$subj"
+            }
+            if ($isByovd -or (-not (Test-IsTrustedBinary -FilePath $drvPath)) -or $subj -notmatch "Microsoft|Red Hat|QEMU|VMware") {
                 [PSCustomObject]@{
                     DriverName = $_.Name
+                    Flag       = if ($isByovd) { "BYOVD-SUSPECT" } else { "3rdParty/Unsigned" }
                     Path       = $drvPath
                     SigStatus  = $dsig.Status
                     Signer     = $subj
@@ -241,15 +351,17 @@ function Invoke-ForensicsScan {
     }
     $taskItems | Add-FormattedBlock -Builder $sb
 
-    # [7/9] Registry Startup Keys & WMI Persistence
-    Write-ScanStep "7/9 (77%)" "Scanning Registry Startup Keys & WMI Subscriptions..."
+    # [7/9] Registry Startup Keys, IFEO Hijacks & WMI Persistence
+    Write-ScanStep "7/9 (77%)" "Scanning Registry Startup Keys, Defender IFEO & WMI Subscriptions..."
     $regPaths = @(
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run",
         "HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run",
         "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce"
     )
     foreach ($rp in $regPaths) {
+        if (-not (Test-Path $rp)) { continue }
         [void]$sb.AppendLine("--- $rp ---")
         $props = Get-ItemProperty -Path $rp
         if ($props) {
@@ -259,14 +371,24 @@ function Invoke-ForensicsScan {
         }
         [void]$sb.AppendLine("")
     }
+    $ifeoKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\MsMpEng.exe"
+    if (Test-Path $ifeoKey) {
+        [void]$sb.AppendLine("[ALERT] IFEO Hijack detected on MsMpEng.exe!")
+        $script:FindingsList.Add("Defender IFEO Hijack detected: $ifeoKey")
+        Write-ActionLog "FINDING" "Defender IFEO Hijack detected: $ifeoKey"
+    }
     [void]$sb.AppendLine("--- WMI Event Subscriptions ---")
     Get-CimInstance -Namespace root\subscription -ClassName __EventFilter | Select-Object Name, Query | Add-FormattedBlock -Builder $sb
     Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | Select-Object Name, CommandLineTemplate, ExecutablePath | Add-FormattedBlock -Builder $sb
 
-    # [8/9] Windows Defender & Local Admin Users
-    Write-ScanStep "8/9 (88%)" "Checking Windows Defender Status, Exclusions & Local Admins..."
-    Get-Service -Name WinDefend, WdNisSvc, SecurityHealthService | Select-Object Name, Status, StartType | Add-FormattedBlock -Builder $sb -AsTable
-    $mp = Get-MpPreference
+    # [8/9] Windows Defender, Tamper Flags & Local Admin Users
+    Write-ScanStep "8/9 (88%)" "Checking Windows Defender Status, Tamper Flags, Exclusions & Local Admins..."
+    Get-Service -Name WinDefend, WdFilter, WdNisSvc, SecurityHealthService | Select-Object Name, Status, StartType | Add-FormattedBlock -Builder $sb -AsTable
+    $defReg = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows Defender" -ErrorAction SilentlyContinue
+    $mpStat = Get-MpComputerStatus -ErrorAction SilentlyContinue
+    $mp     = Get-MpPreference -ErrorAction SilentlyContinue
+    [void]$sb.AppendLine("DisableAntiSpyware : $($defReg.DisableAntiSpyware) | DisableAntiVirus : $($defReg.DisableAntiVirus)")
+    [void]$sb.AppendLine("RealTimeProtection : $($mpStat.RealTimeProtectionEnabled) | AntivirusEnabled : $($mpStat.AntivirusEnabled)")
     [void]$sb.AppendLine("ExclusionPaths     : $($mp.ExclusionPath -join ', ')")
     [void]$sb.AppendLine("ExclusionProcesses : $($mp.ExclusionProcess -join ', ')")
     [void]$sb.AppendLine("")
@@ -279,17 +401,19 @@ function Invoke-ForensicsScan {
     (net localgroup Administrators) | ForEach-Object { [void]$sb.AppendLine($_) }
     [void]$sb.AppendLine("")
 
-    # [9/9] Staging Folders & Dynamic IIS Web Roots
+    # [9/9] Staging Folders (Excludes Dynamics NAV Assembly Cache & Defender Platform) & Dynamic IIS Web Roots
     Write-ScanStep "9/9 (100%)" "Scanning Staging Folders & All IIS Web Roots..."
     $daysBack    = (Get-Date).AddDays(-14)
     $stagingDirs = @("C:\ProgramData", "C:\Windows\Temp", "C:\Windows\Debug", "C:\Windows\inf\aspnet", "C:\Windows\Fonts", "C:\Users\Public")
     foreach ($sd in $stagingDirs) {
         if (Test-Path $sd) {
-            Get-ChildItem -Path $sd -Include *.exe,*.dll,*.bat,*.cmd,*.ps1,*.vbs,*.dat,*.py -Recurse -Force |
+            Get-ChildItem -Path $sd -Include *.exe,*.dll,*.sys,*.bat,*.cmd,*.ps1,*.vbs,*.dat,*.py -Recurse -Force |
                 Where-Object {
                     $_.Length -gt 0 -and ($_.CreationTime -ge $daysBack -or $_.LastWriteTime -ge $daysBack) -and
                     $_.Name -notmatch "^(mpcmdrun|MpSigStub|cleanmgr\.exe)$" -and
-                    $_.FullName -notmatch "\\Windows\\Temp\\[0-9a-zA-Z]{8,16}\.ps1$"
+                    $_.FullName -notmatch "\\Windows\\Temp\\[0-9a-zA-Z]{8,16}\.ps1$" -and
+                    $_.FullName -notmatch "\\ProgramData\\Microsoft\\Windows Defender\\" -and
+                    $_.FullName -notmatch "\\ProgramData\\Microsoft\\Microsoft Dynamics NAV\\"
                 } |
                 Select-Object FullName, Length, CreationTime, LastWriteTime | Add-FormattedBlock -Builder $sb
         }
@@ -581,7 +705,7 @@ function Invoke-InboundIPAudit {
 }
 
 # ==============================================================================
-# MODULE 3: SURGICAL MALWARE REMEDIATION + ACTION LOGGING
+# MODULE 3: SURGICAL MALWARE REMEDIATION + ACTION LOGGING (v1.4.0)
 # ==============================================================================
 function Invoke-MalwareClean {
     Write-Host "`n=== [MODE 3] STARTING SURGICAL MALWARE REMEDIATION & CLEANUP ===" -ForegroundColor Yellow
@@ -591,15 +715,19 @@ function Invoke-MalwareClean {
         return
     }
 
-    Write-ActionLog "REMEDIATE" "Started Mode [3] Surgical Malware Remediation."
-    $QuarantineDir = "C:\Quarantine_IR_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+    $cleanStamp    = Get-Date -Format "yyyyMMdd_HHmmss"
+    $QuarantineDir = "C:\Quarantine_IR_$cleanStamp"
+    $RegBackupDir  = "$ReportDir\RegBackup_$cleanStamp"
     New-Item -Path $QuarantineDir -ItemType Directory -Force | Out-Null
+    New-Item -Path $RegBackupDir  -ItemType Directory -Force | Out-Null
+    Write-ActionLog "REMEDIATE" "Started Mode [3] Surgical Malware Remediation (Quarantine=$QuarantineDir, RegBackup=$RegBackupDir)."
+    $rebootRequired = $false
 
-    # [1/7] Process Tree Kill
-    Write-Host "`n[1/7 (14%)] Terminating known malicious process trees..." -ForegroundColor Cyan
-    $killNameRegex = "xmrig|mshv|w6b85|w1278|winhost|agent\.exe|logon32\.exe|nxc\.exe|GodPotato|conhoz|upsupx3|lsma22|msedgewebview2"
-    $killPathRegex = "\\ProgramData\\\.|\\ProgramData\\MyDaemon|\\ProgramData\\win|\\Windows\\Temp\\svchost\.exe|\\Windows\\Temp\\conhoz\.exe|\\Windows\\inf\\aspnet\\"
-    $killCmdRegex  = "203\.154\.58\.|item\.dat|ok\.dat|watchdog\.cmd|msedgewebview\.py|loader\.py|Temp\\up\.ps1|wmia\.bat|-kalive2|-enc|-EncodedCommand"
+    # [1/9] Process Tree Kill (Includes Temp .cmd/.bat hosts & WinMsSvc/iis2shell)
+    Write-Host "`n[1/9 (11%)] Terminating known malicious process trees..." -ForegroundColor Cyan
+    $killNameRegex = "xmrig|mshv|w6b85|w1278|winhost|agent\.exe|logon32\.exe|nxc\.exe|GodPotato|conhoz|upsupx3|lsma22|msedgewebview2|WinMsSvc|iis2shell"
+    $killPathRegex = "\\ProgramData\\\.|\\ProgramData\\MyDaemon|\\ProgramData\\win|\\ProgramData\\Microsoft\\Device Stage\\|\\ProgramData\\Microsoft\\EdgeUpdate\\|\\Windows\\Temp\\svchost\.exe|\\Windows\\Temp\\conhoz\.exe|\\Windows\\Temp\\WinMsSvc\.exe|\\Windows\\inf\\aspnet\\"
+    $killCmdRegex  = "203\.154\.58\.|item\.dat|ok\.dat|watchdog\.cmd|msedgewebview\.py|loader\.py|Temp\\up\.ps1|wmia\.bat|-kalive2|-enc|-EncodedCommand|\\Windows\\Temp\\[^""\s]+\.(cmd|bat)"
 
     for ($pass = 1; $pass -le 2; $pass++) {
         $targets = Get-CimInstance Win32_Process | Where-Object {
@@ -611,7 +739,7 @@ function Invoke-MalwareClean {
         }
         foreach ($t in $targets) {
             taskkill.exe /F /T /PID $($t.ProcessId) | Out-Null
-            $msg = "Terminated malicious process tree: $($t.Name) (PID: $($t.ProcessId)) Path: $($t.ExecutablePath)"
+            $msg = "Terminated malicious process tree: $($t.Name) (PID: $($t.ProcessId)) Path: $($t.ExecutablePath) CMD: $($t.CommandLine)"
             $script:ActionsList.Add($msg)
             Write-ActionLog "KILLED" $msg
             Write-Host "  -> [TREE KILLED] $($t.Name) (PID: $($t.ProcessId))" -ForegroundColor Yellow
@@ -619,30 +747,21 @@ function Invoke-MalwareClean {
         Start-Sleep -Milliseconds 600
     }
 
-    # [2/7] Remove Malicious Scheduled Tasks
-    Write-Host "`n[2/7 (28%)] Removing malicious Scheduled Tasks (Root & Subfolders)..." -ForegroundColor Cyan
-    Get-ScheduledTask | ForEach-Object {
-        $actions = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join " "
-        $isKnownRogueName = ($_.TaskName -match "^(Mysa1|ok|oka|MyTaska|msedgewebview|SqlDataProtection)$") -or ($_.TaskName -match "^MicrosoftEdgeUpdateTask[0-9a-fA-F]{4}$")
-        $isRogueAction    = ($actions -match "203\.154\.58\.|ProgramData\\\.|ProgramData\\win|ProgramData\\MyDaemon|item\.dat|ok\.dat|DataWatch\.ps1|conhoz|lsma22|wmia\.bat")
-        if ($isKnownRogueName -or $isRogueAction) {
-            $fullTask = "$($_.TaskPath)$($_.TaskName)"
-            schtasks.exe /delete /tn "$fullTask" /f | Out-Null
-            Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false
-            $msg = "Removed rogue Scheduled Task: $fullTask"
-            $script:ActionsList.Add($msg)
-            Write-ActionLog "REMOVED-TASK" $msg
-            Write-Host "  -> [REMOVED TASK] $fullTask" -ForegroundColor Yellow
-        }
+    # [2/9] Remove Malicious Scheduled Tasks (Includes EdgeUpdate sideloading spoof)
+    Write-Host "`n[2/9 (22%)] Removing malicious Scheduled Tasks (Root & Subfolders)..." -ForegroundColor Cyan
+    foreach ($task in (Get-SuspiciousScheduledTasks)) {
+        $fullTask = "$($task.TaskPath)$($task.TaskName)"
+        schtasks.exe /delete /tn "$fullTask" /f | Out-Null
+        Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false
+        $msg = "Removed rogue Scheduled Task: $fullTask"
+        $script:ActionsList.Add($msg)
+        Write-ActionLog "REMOVED-TASK" $msg
+        Write-Host "  -> [REMOVED TASK] $fullTask" -ForegroundColor Yellow
     }
 
-    # [3/7] Remove Malicious Services
-    Write-Host "`n[3/7 (42%)] Removing malicious Windows Services..." -ForegroundColor Cyan
-    $badServices = Get-CimInstance Win32_Service | Where-Object {
-        $_.Name -eq "MicrosoftEdgeWebView2Broker" -or
-        $_.PathName -match "203\.154\.58\.|ProgramData\\\.|ProgramData\\win|ProgramData\\MyDaemon|msedgewebview2|conhoz|lsma22|upsupx3|wmia\.bat"
-    }
-    foreach ($svc in $badServices) {
+    # [3/9] Remove Malicious Windows Services (Temp\*.exe, Device Stage\svchost.exe, fake svchost)
+    Write-Host "`n[3/9 (33%)] Removing malicious Windows Services..." -ForegroundColor Cyan
+    foreach ($svc in (Get-SuspiciousServices)) {
         Stop-Service -Name $svc.Name -Force
         sc.exe delete "$($svc.Name)" | Out-Null
         $msg = "Deleted rogue Windows Service: $($svc.Name) ($($svc.PathName))"
@@ -651,8 +770,49 @@ function Invoke-MalwareClean {
         Write-Host "  -> [DELETED SERVICE] $($svc.Name)" -ForegroundColor Yellow
     }
 
-    # [4/7] Quarantine Recent / Signature-Matched IIS Web Shells
-    Write-Host "`n[4/7 (57%)] Quarantining malicious IIS Web Scripts across all websites..." -ForegroundColor Cyan
+    # [4/9] Stop & Remove BYOVD Kernel Drivers from Temp / ProgramData / Public
+    Write-Host "`n[4/9 (44%)] Stopping & removing BYOVD / untrusted kernel drivers..." -ForegroundColor Cyan
+    foreach ($drv in (Get-SuspiciousKernelDrivers)) {
+        sc.exe stop "$($drv.DriverName)" | Out-Null
+        sc.exe delete "$($drv.DriverName)" | Out-Null
+        if ($drv.Path -and (Test-Path $drv.Path)) {
+            $dest = "$QuarantineDir\$($drv.DriverName)_$(Split-Path $drv.Path -Leaf)_$(Get-Random).quarantine"
+            Move-Item -Path $drv.Path -Destination $dest -Force
+            if (Test-Path $drv.Path) {
+                $rebootRequired = $true
+                Write-ActionLog "BYOVD-LOCKED" "BYOVD driver file locked (reboot needed): $($drv.Path)"
+            }
+        }
+        $msg = "Removed BYOVD/Suspicious Kernel Driver: $($drv.DriverName) ($($drv.Path))"
+        $script:ActionsList.Add($msg)
+        Write-ActionLog "REMOVED-DRV" $msg
+        Write-Host "  -> [REMOVED DRIVER] $($drv.DriverName) ($($drv.Path))" -ForegroundColor Yellow
+    }
+
+    # [5/9] Clean Suspicious Registry Run / RunOnce Keys (Backup First)
+    Write-Host "`n[5/9 (55%)] Cleaning suspicious Registry Run/RunOnce autoruns..." -ForegroundColor Cyan
+    $badRuns = Get-SuspiciousRunKeys
+    if ($badRuns.Count -gt 0) {
+        reg.exe export "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" "$RegBackupDir\HKLM_Run.reg" /y 2>&1 | Out-Null
+        reg.exe export "HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" "$RegBackupDir\HKCU_Run.reg" /y 2>&1 | Out-Null
+        foreach ($rk in $badRuns) {
+            Remove-ItemProperty -Path $rk.RegPath -Name $rk.Name -Force
+            $msg = "Removed suspicious Run key: $($rk.RegPath)\$($rk.Name) = $($rk.RawValue)"
+            $script:ActionsList.Add($msg)
+            Write-ActionLog "REMOVED-REG" $msg
+            Write-Host "  -> [REMOVED RUN KEY] $($rk.Name) ($($rk.RawValue))" -ForegroundColor Yellow
+
+            $exePath = ($rk.Normalized -replace '^"|"$', '') -replace '\s+.*$', ''
+            if ($exePath -and (Test-Path $exePath) -and ($exePath -notmatch "\\Windows\\(System32|SysWOW64)\\")) {
+                $dest = "$QuarantineDir\$(Split-Path $exePath -Leaf)_$(Get-Random).quarantine"
+                Move-Item -Path $exePath -Destination $dest -Force
+                Write-ActionLog "QUARANTINE" "Quarantined RunKey binary: $exePath -> $dest"
+            }
+        }
+    }
+
+    # [6/9] Quarantine Recent / Signature-Matched IIS Web Shells
+    Write-Host "`n[6/9 (66%)] Quarantining malicious IIS Web Scripts across all websites..." -ForegroundColor Cyan
     $daysBack          = (Get-Date).AddDays(-14)
     $shellContentRegex = "Process\.Start|WScript\.Shell|cmd\.exe|powershell|FromBase64String|eval\s*\(|Request\.Files.*SaveAs"
     foreach ($wr in (Get-AllWebRoots)) {
@@ -671,9 +831,10 @@ function Invoke-MalwareClean {
         }
     }
 
-    # [5/7] Wipe Staging Folders, Payloads & Apply Decoy File Locks
-    Write-Host "`n[5/7 (71%)] Removing staging folders/files & locking decoy paths..." -ForegroundColor Cyan
-    $malwareDirs = @(
+    # [7/9] Wipe Staging Folders, Payloads & Apply Decoy File Locks
+    Write-Host "`n[7/9 (77%)] Removing staging folders/files & locking decoy paths..." -ForegroundColor Cyan
+    $malwareDirs = New-Object System.Collections.Generic.List[string]
+    @(
         "C:\ProgramData\.com.microsoft",
         "C:\ProgramData\.ycvqj.com.microsoft",
         "C:\ProgramData\.k-203.154.58.34_80",
@@ -682,10 +843,22 @@ function Invoke-MalwareClean {
         "C:\ProgramData\MyDaemon",
         "C:\ProgramData\win",
         "C:\ProgramData\win32",
+        "C:\ProgramData\Microsoft\Device Stage",
+        "C:\ProgramData\Microsoft\EdgeUpdate",
         "C:\Windows\Temp\lp",
         "C:\Users\Public\Documents\Temp"
-    )
-    foreach ($dir in $malwareDirs) {
+    ) | ForEach-Object { $malwareDirs.Add($_) }
+
+    # Dynamic staging directories in C:\ProgramData: 6-hex-char folders containing matching .ps1, and DeviceHealth_<hex>
+    Get-ChildItem -Path "C:\ProgramData" -Directory -Force | ForEach-Object {
+        if ($_.Name -match "^DeviceHealth_[0-9a-fA-F]{6,}$") {
+            $malwareDirs.Add($_.FullName)
+        } elseif ($_.Name -match "^[0-9a-fA-F]{6}$" -and (Test-Path (Join-Path $_.FullName "$($_.Name).ps1"))) {
+            $malwareDirs.Add($_.FullName)
+        }
+    }
+
+    foreach ($dir in ($malwareDirs | Select-Object -Unique)) {
         if (Test-Path $dir) {
             attrib -R -S -H $dir /S /D
             Remove-Item -Path $dir -Recurse -Force
@@ -707,11 +880,25 @@ function Invoke-MalwareClean {
     }
     Write-ActionLog "HARDEN" "Placed Read-Only/System/Hidden decoy locks on Temp\svchost.exe, Temp\wmia.bat, ProgramData\MyDaemon"
 
-    $looseFiles = Get-ChildItem -Path "C:\Windows\Temp","C:\Windows\Debug","C:\Windows\inf\aspnet","C:\Windows\Fonts","C:\Users\Public\Documents" `
-        -Include conhoz.exe,upsupx3.exe,lsma22.exe,m17M2.dll,item.dat,ok.dat,DataWatch.ps1,up.ps1,aa.ps1,ka24kz.ps1,cl_cee46b.bat,xm_boot_cee46b.ps1,xm_cee46b.ps1,xm_fix_32bfd4.bat,u79a52d.ps1 -Recurse -Force
+    # Known loose payloads + recent suspicious .bat/.cmd/.exe/.sys in C:\Windows\Temp
+    $looseFiles = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    Get-ChildItem -Path "C:\Windows\Temp","C:\Windows\Debug","C:\Windows\inf\aspnet","C:\Windows\Fonts","C:\Users\Public\Documents" `
+        -Include conhoz.exe,upsupx3.exe,lsma22.exe,m17M2.dll,item.dat,ok.dat,DataWatch.ps1,up.ps1,aa.ps1,ka24kz.ps1,cl_cee46b.bat,xm_boot_cee46b.ps1,xm_cee46b.ps1,xm_fix_32bfd4.bat,u79a52d.ps1,WinMsSvc.exe,w.cmd,c.json,m.log -Recurse -Force |
+        ForEach-Object { $looseFiles.Add($_) }
+    if (Test-Path "C:\ProgramData\Microsoft\MapData\FontCacheSvc.dll") {
+        $looseFiles.Add((Get-Item "C:\ProgramData\Microsoft\MapData\FontCacheSvc.dll" -Force))
+    }
+    if (Test-Path "C:\ProgramData\Microsoft\Windows\iis2shell.exe") {
+        $looseFiles.Add((Get-Item "C:\ProgramData\Microsoft\Windows\iis2shell.exe" -Force))
+    }
+    # Recent suspicious .bat/.cmd and unsigned .exe in C:\Windows\Temp
+    Get-ChildItem -Path "C:\Windows\Temp" -Include *.bat,*.cmd,*.exe,*.sys -File -Force | Where-Object {
+        $_.CreationTime -ge $daysBack -and $_.Length -gt 0 -and
+        $_.Name -notmatch "^(mpcmdrun|MpSigStub|cleanmgr\.exe|wmia\.bat|svchost\.exe)$"
+    } | ForEach-Object { $looseFiles.Add($_) }
 
-    $rebootRequired = $false
-    foreach ($lf in $looseFiles) {
+    foreach ($lf in ($looseFiles | Sort-Object FullName -Unique)) {
+        if (-not (Test-Path $lf.FullName)) { continue }
         attrib -R -S -H $lf.FullName
         Remove-Item -Path $lf.FullName -Force
         if (Test-Path $lf.FullName) {
@@ -731,42 +918,76 @@ function Invoke-MalwareClean {
         }
     }
 
-    # [6/7] Wipe Defender Exclusions & Restore Service
-    Write-Host "`n[6/7 (85%)] Clearing Defender Exclusions & Restoring WinDefend..." -ForegroundColor Cyan
-    $mp = Get-MpPreference
-    foreach ($ep in $mp.ExclusionPath) {
-        Remove-MpPreference -ExclusionPath $ep
-        $msg = "Removed tampered Defender ExclusionPath: $ep"
-        $script:ActionsList.Add($msg)
-        Write-ActionLog "DEFENDER-FIX" $msg
-        Write-Host "  -> [REMOVED EXCLUSION PATH] $ep" -ForegroundColor Yellow
-    }
-    foreach ($eproc in $mp.ExclusionProcess) {
-        Remove-MpPreference -ExclusionProcess $eproc
-        $msg = "Removed tampered Defender ExclusionProcess: $eproc"
-        $script:ActionsList.Add($msg)
-        Write-ActionLog "DEFENDER-FIX" $msg
-        Write-Host "  -> [REMOVED EXCLUSION PROCESS] $eproc" -ForegroundColor Yellow
+    # [8/9] Restore Windows Defender FIRST (IFEO -> Policy -> MpCmdRun -WdEnable), THEN Wipe Exclusions & Enable RTP
+    Write-Host "`n[8/9 (88%)] Restoring Windows Defender, wiping Exclusions & enabling Real-Time Protection..." -ForegroundColor Cyan
+    reg.exe export "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" "$RegBackupDir\DefenderPolicy.reg" /y 2>&1 | Out-Null
+    reg.exe export "HKLM\SOFTWARE\Microsoft\Windows Defender" "$RegBackupDir\DefenderMain.reg" /y 2>&1 | Out-Null
+
+    # 8.1 Remove IFEO hijacks
+    foreach ($ifeoExe in @("MsMpEng.exe", "MpDefenderCoreService.exe")) {
+        $ifeoPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$ifeoExe"
+        if (Test-Path $ifeoPath) {
+            Remove-Item -Path $ifeoPath -Recurse -Force
+            $msg = "Removed Defender IFEO hijack: $ifeoPath"
+            $script:ActionsList.Add($msg)
+            Write-ActionLog "DEFENDER-FIX" $msg
+            Write-Host "  -> [REMOVED IFEO] $ifeoExe" -ForegroundColor Yellow
+        }
     }
 
-    foreach ($s in @("WinDefend", "WdNisSvc", "SecurityHealthService")) {
-        if (Get-Service -Name $s) {
-            Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$s" -Name "Start" -Value 2
-        }
+    # 8.2 Clear Disable policies
+    $polDef = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender"
+    if (Test-Path $polDef) {
+        Remove-ItemProperty -Path $polDef -Name "DisableAntiSpyware","DisableAntiVirus" -ErrorAction SilentlyContinue
+    }
+    $polRtp = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection"
+    if (Test-Path $polRtp) {
+        Remove-ItemProperty -Path $polRtp -Name "DisableRealtimeMonitoring","DisableBehaviorMonitoring","DisableIOAVProtection" -ErrorAction SilentlyContinue
+    }
+
+    # 8.3 Re-enable via official MpCmdRun.exe -WdEnable and verify service STAYS Running
+    $mpCmd = Get-DefenderBinaryPath -BinaryName "MpCmdRun.exe"
+    if ($mpCmd) {
+        Write-Host "  -> Running $mpCmd -WdEnable ..." -ForegroundColor Gray
+        & $mpCmd -WdEnable | Out-Null
+        Write-ActionLog "DEFENDER-FIX" "Executed $mpCmd -WdEnable"
     }
     Start-Service -Name WinDefend
     Start-Service -Name WdNisSvc
+    Start-Sleep -Seconds 5
+
     $wd = Get-Service -Name WinDefend
     if ($wd.Status -ne "Running") {
-        Write-Host "  -> [INFO] WinDefend is '$($wd.Status)'. Reboot required to reload ELAM drivers." -ForegroundColor Yellow
+        Write-Host "  -> [WARN] WinDefend is '$($wd.Status)' after 5s. Reboot or Safe Mode fix may be required." -ForegroundColor Red
+        Write-ActionLog "DEFENDER-WARN" "WinDefend status is '$($wd.Status)' after -WdEnable and 5s stability check."
         $rebootRequired = $true
     } else {
-        Write-ActionLog "DEFENDER-FIX" "Verified WinDefend service is Running."
+        Write-ActionLog "DEFENDER-FIX" "Verified WinDefend service stays Running after 5s."
         Write-Host "  -> [PASS] WinDefend is Running!" -ForegroundColor Green
+
+        # 8.4 NOW that WinDefend is Running, wipe ALL tampered Exclusions & re-enable Real-Time Protection
+        $mp = Get-MpPreference
+        foreach ($ep in $mp.ExclusionPath) {
+            Remove-MpPreference -ExclusionPath $ep
+            $msg = "Removed tampered Defender ExclusionPath: $ep"
+            $script:ActionsList.Add($msg)
+            Write-ActionLog "DEFENDER-FIX" $msg
+            Write-Host "  -> [REMOVED EXCLUSION PATH] $ep" -ForegroundColor Yellow
+        }
+        foreach ($eproc in $mp.ExclusionProcess) {
+            Remove-MpPreference -ExclusionProcess $eproc
+            $msg = "Removed tampered Defender ExclusionProcess: $eproc"
+            $script:ActionsList.Add($msg)
+            Write-ActionLog "DEFENDER-FIX" $msg
+            Write-Host "  -> [REMOVED EXCLUSION PROCESS] $eproc" -ForegroundColor Yellow
+        }
+        Set-MpPreference -DisableRealtimeMonitoring $false
+        Write-ActionLog "DEFENDER-FIX" "Enabled Defender Real-Time Protection (DisableRealtimeMonitoring=False)."
+        Write-Host "  -> [PASS] Real-Time Protection enabled." -ForegroundColor Green
     }
 
-    # [7/7] Interactive Prompt for Any Remaining Untrusted Processes
-    Write-Host "`n[7/7 (100%)] Checking for remaining unknown untrusted processes..." -ForegroundColor Cyan
+    # [9/9] Interactive Prompt for Any Remaining Untrusted Processes
+    Write-Host "`n[9/9 (100%)] Checking for remaining unknown untrusted processes..." -ForegroundColor Cyan
     $unknownProcs = Get-CimInstance Win32_Process | Where-Object {
         $_.ProcessId -ne $PID -and $_.ProcessId -gt 4 -and $_.ExecutablePath -and (Test-Path $_.ExecutablePath) -and
         (-not (Test-IsTrustedBinary -FilePath $_.ExecutablePath))
@@ -792,9 +1013,10 @@ function Invoke-MalwareClean {
     }
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "Quarantine Folder: $QuarantineDir" -ForegroundColor White
+    Write-Host "Quarantine Folder : $QuarantineDir" -ForegroundColor White
+    Write-Host "Registry Backups  : $RegBackupDir" -ForegroundColor White
     if ($rebootRequired) {
-        Write-Host "[ACTION REQUIRED] Reboot the server to complete locked file deletion." -ForegroundColor Yellow
+        Write-Host "[ACTION REQUIRED] Reboot the server to complete locked file / BYOVD driver / Defender cleanup." -ForegroundColor Yellow
     } else {
         Write-Host "[DONE] Cleanup finished. Run Option [4] Post-Remediation Audit to verify & generate Customer Summary." -ForegroundColor Green
     }
@@ -823,12 +1045,12 @@ function Invoke-PostCheckAudit {
 
     Write-Host "`n=== [MODE 4] POST-REMEDIATION SECURITY AUDIT ($(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) ===`n" -ForegroundColor Cyan
 
-    # 1. Known Malware & Untrusted Processes (Whitelists Proxmox/VirtIO Guest Agent)
+    # 1. Known Malware, Temp Script Hosts & Untrusted Processes
     $badProcs = @(Get-CimInstance Win32_Process | Where-Object {
         $_.ProcessId -ne $PID -and $_.ProcessId -gt 4 -and (
-            $_.Name -match "xmrig|mshv|w6b85|w1278|winhost|agent\.exe|logon32\.exe|nxc\.exe|GodPotato|conhoz|upsupx3|lsma22|msedgewebview2" -or
-            $_.ExecutablePath -match "\\ProgramData\\\.|\\ProgramData\\MyDaemon|\\Windows\\Temp\\svchost\.exe" -or
-            $_.CommandLine -match "203\.154\.58\.|item\.dat|ok\.dat|watchdog\.cmd|-kalive2|-enc|-EncodedCommand" -or
+            $_.Name -match "xmrig|mshv|w6b85|w1278|winhost|agent\.exe|logon32\.exe|nxc\.exe|GodPotato|conhoz|upsupx3|lsma22|msedgewebview2|WinMsSvc|iis2shell" -or
+            $_.ExecutablePath -match "\\ProgramData\\\.|\\ProgramData\\MyDaemon|\\ProgramData\\Microsoft\\Device Stage\\|\\ProgramData\\Microsoft\\EdgeUpdate\\|\\Windows\\Temp\\svchost\.exe" -or
+            $_.CommandLine -match "203\.154\.58\.|item\.dat|ok\.dat|watchdog\.cmd|-kalive2|-enc|-EncodedCommand|\\Windows\\Temp\\[^""\s]+\.(cmd|bat)" -or
             (-not (Test-IsTrustedBinary -FilePath $_.ExecutablePath))
         )
     })
@@ -836,57 +1058,39 @@ function Invoke-PostCheckAudit {
 
     # 2. Outbound Connections
     $badConns = @(Get-NetTCPConnection -State Established, SynSent | Where-Object {
-        $_.RemoteAddress -in @("203.154.58.34", "203.154.58.48", "108.165.140.152") -or $_.RemotePort -in @(3333, 4444, 5555, 6666, 7777, 14444, 33333)
+        $_.RemoteAddress -in @("203.154.58.34", "203.154.58.48", "108.165.140.152", "141.94.96.144", "43.160.248.164") -or
+        $_.RemotePort -in @(3333, 4444, 5555, 6666, 7777, 8888, 14444, 33333)
     })
     Assert-Clean "2. Network Connections (No C2 or mining pool traffic)" ($badConns.Count -eq 0) (($badConns | ForEach-Object { "$($_.RemoteAddress):$($_.RemotePort)" }) -join ", ")
 
     # 3. Scheduled Tasks
-    $badTasks = @(Get-ScheduledTask | Where-Object {
-        $actions = ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join " "
-        $isKnownRogue = ($_.TaskName -match "^(Mysa1|ok|oka|MyTaska|msedgewebview|SqlDataProtection)$") -or ($_.TaskName -match "^MicrosoftEdgeUpdateTask[0-9a-fA-F]{4}$")
-        $isBadAction  = ($actions -match "203\.154\.58\.|ProgramData\\\.|ProgramData\\win|ProgramData\\MyDaemon|item\.dat|ok\.dat|DataWatch\.ps1|conhoz|lsma22|wmia\.bat")
-        $isKnownRogue -or $isBadAction
-    })
-    Assert-Clean "3. Scheduled Tasks (No rogue root or UPnP tasks)" ($badTasks.Count -eq 0) (($badTasks | ForEach-Object { "$($_.TaskPath)$($_.TaskName)" }) -join ", ")
+    $badTasks = Get-SuspiciousScheduledTasks
+    Assert-Clean "3. Scheduled Tasks (No rogue root, Edge spoof, or UPnP tasks)" ($badTasks.Count -eq 0) (($badTasks | ForEach-Object { "$($_.TaskPath)$($_.TaskName)" }) -join ", ")
 
     # 4. Windows Services
-    $badSvcs = @(Get-CimInstance Win32_Service | Where-Object {
-        $_.Name -eq "MicrosoftEdgeWebView2Broker" -or
-        $_.PathName -match "203\.154\.58\.|ProgramData\\\.|ProgramData\\win|ProgramData\\MyDaemon|Temp\\|conhoz|lsma22|upsupx3"
-    })
+    $badSvcs = Get-SuspiciousServices
     Assert-Clean "4. Windows Services (No suspicious service binaries)" ($badSvcs.Count -eq 0) (($badSvcs | ForEach-Object { "$($_.Name) -> $($_.PathName)" }) -join ", ")
 
-    # 5. Unsigned / Untrusted Kernel Drivers
-    $badDrivers = @(Get-CimInstance Win32_SystemDriver | Where-Object { $_.State -eq "Running" -and $_.PathName } | ForEach-Object {
-        $drvPath = $_.PathName -replace "^\\\?\?\\", "" -replace "^\\SystemRoot\\", "$env:SystemRoot\"
-        if ((Test-Path $drvPath) -and (-not (Test-IsTrustedBinary -FilePath $drvPath))) {
-            "$($_.Name) ($drvPath)"
-        }
-    })
-    Assert-Clean "5. Kernel Drivers (All running drivers validly signed)" ($badDrivers.Count -eq 0) ($badDrivers -join ", ")
+    # 5. Unsigned / BYOVD Kernel Drivers
+    $badDrivers = Get-SuspiciousKernelDrivers
+    Assert-Clean "5. Kernel Drivers (No unsigned or BYOVD Temp/ProgramData drivers)" ($badDrivers.Count -eq 0) (($badDrivers | ForEach-Object { "$($_.DriverName) [$($_.Reason)] -> $($_.Path)" }) -join ", ")
 
-    # 6. Registry Run Keys
-    $badReg = @()
-    foreach ($rp in @("HKLM:\Software\Microsoft\Windows\CurrentVersion\Run", "HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce")) {
-        $props = Get-ItemProperty -Path $rp
-        if ($props) {
-            $props.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS" } | ForEach-Object {
-                if ($_.Value -match "ProgramData|Temp|powershell|cmd|203\.154|w6b85|winhost|agent") {
-                    $badReg += "$($_.Name)=$($_.Value)"
-                }
-            }
-        }
-    }
-    Assert-Clean "6. Registry Run Keys (No suspicious autoruns)" ($badReg.Count -eq 0) ($badReg -join "; ")
+    # 6. Registry Run Keys (HKLM, WOW6432Node, HKCU)
+    $badReg = Get-SuspiciousRunKeys
+    Assert-Clean "6. Registry Run Keys (No suspicious autoruns)" ($badReg.Count -eq 0) (($badReg | ForEach-Object { "$($_.Name)=$($_.RawValue)" }) -join "; ")
 
-    # 7. Windows Defender
+    # 7. Windows Defender (Running, RTP=True, No IFEO, Valid Signature, Clean Exclusions incl. Root Drives)
     $wdSvc      = Get-Service -Name WinDefend
     $mpPref     = Get-MpPreference
-    $sigOk      = Test-IsTrustedBinary -FilePath "C:\Program Files\Windows Defender\MsMpEng.exe"
-    $badExPath  = @($mpPref.ExclusionPath | Where-Object { $_ -match "Windows\\Debug|Windows\\Temp|ProgramData|aspnet|conhoz|upsupx3" })
-    $badExProc  = @($mpPref.ExclusionProcess | Where-Object { $_ -match "powershell|conhoz|upsupx3|cmd" })
-    $defenderOk = ($wdSvc.Status -eq "Running") -and $sigOk -and ($badExPath.Count -eq 0) -and ($badExProc.Count -eq 0)
-    Assert-Clean "7. Windows Defender (Running, Valid Signature, Clean Exclusions)" $defenderOk ("Status=$($wdSvc.Status), Trusted=$sigOk, BadPaths=$($badExPath.Count), BadProcs=$($badExProc.Count)")
+    $mpStat     = Get-MpComputerStatus
+    $msMpPath   = Get-DefenderBinaryPath -BinaryName "MsMpEng.exe"
+    $sigOk      = if ($msMpPath) { Test-IsTrustedBinary -FilePath $msMpPath } else { $false }
+    $ifeoClean  = -not (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\MsMpEng.exe")
+    $rtpOn      = ($mpStat.RealTimeProtectionEnabled -eq $true)
+    $badExPath  = @($mpPref.ExclusionPath | Where-Object { $_ -match "^[A-Za-z]:\\?$|Windows\\Debug|Windows\\Temp|Windows\\System|ProgramData|aspnet|conhoz|upsupx3|win\.exe" })
+    $badExProc  = @($mpPref.ExclusionProcess | Where-Object { $_ -match "powershell|conhoz|upsupx3|cmd|win\.exe" })
+    $defenderOk = ($wdSvc.Status -eq "Running") -and $rtpOn -and $sigOk -and $ifeoClean -and ($badExPath.Count -eq 0) -and ($badExProc.Count -eq 0)
+    Assert-Clean "7. Windows Defender (Running, RTP On, No IFEO, Clean Exclusions)" $defenderOk ("Status=$($wdSvc.Status), RTP=$rtpOn, IFEO_Clean=$ifeoClean, Trusted=$sigOk, BadPaths=$($badExPath.Count), BadProcs=$($badExProc.Count)")
 
     # 8. Dynamic IIS Web Roots
     $daysBack          = (Get-Date).AddDays(-14)
@@ -900,14 +1104,23 @@ function Invoke-PostCheckAudit {
     }
     Assert-Clean "8. All IIS Web Roots (No recent or signature-matched web shells)" ($webScripts.Count -eq 0) (($webScripts | Select-Object -ExpandProperty FullName) -join ", ")
 
-    # 9. Temp & Staging Folders (Excludes cleanmgr temp & PowerShell transient scripts)
-    $leftPayloads = @(Get-ChildItem -Path "C:\Windows\Debug","C:\Windows\inf\aspnet","C:\Windows\Temp","C:\Windows\Fonts" -Include *.exe,*.dll,*.bat,*.cmd,*.ps1,*.dat -Recurse -Force |
+    # 9. System/Temp & ProgramData Staging Folders
+    $leftPayloads = @(Get-ChildItem -Path "C:\Windows\Debug","C:\Windows\inf\aspnet","C:\Windows\Temp","C:\Windows\Fonts" -Include *.exe,*.dll,*.sys,*.bat,*.cmd,*.ps1,*.dat -Recurse -Force |
         Where-Object {
             $_.CreationTime -ge $daysBack -and $_.Length -gt 0 -and
             $_.Name -notmatch "^(mpcmdrun|MpSigStub|cleanmgr\.exe)$" -and
             $_.FullName -notmatch "\\Windows\\Temp\\[0-9a-zA-Z]{8,16}\.ps1$"
-        })
-    Assert-Clean "9. System/Temp Folders (No active malware payloads or .dead DLLs)" ($leftPayloads.Count -eq 0) (($leftPayloads | Select-Object -ExpandProperty FullName) -join ", ")
+        } | Select-Object -ExpandProperty FullName)
+
+    # Also check rogue ProgramData staging folders
+    Get-ChildItem -Path "C:\ProgramData" -Directory -Force | ForEach-Object {
+        if ($_.Name -match "^DeviceHealth_[0-9a-fA-F]{6,}$") { $leftPayloads += $_.FullName }
+        elseif ($_.Name -match "^[0-9a-fA-F]{6}$" -and (Test-Path (Join-Path $_.FullName "$($_.Name).ps1"))) { $leftPayloads += $_.FullName }
+    }
+    foreach ($rogueDir in @("C:\ProgramData\Microsoft\Device Stage", "C:\ProgramData\Microsoft\EdgeUpdate", "C:\ProgramData\Microsoft\MapData\FontCacheSvc.dll")) {
+        if (Test-Path $rogueDir) { $leftPayloads += $rogueDir }
+    }
+    Assert-Clean "9. System/Temp & Staging Folders (No active malware payloads)" ($leftPayloads.Count -eq 0) ($leftPayloads -join ", ")
 
     # 10. CPU Load
     $cpuLoad = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
