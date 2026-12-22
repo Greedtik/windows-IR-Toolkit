@@ -1,19 +1,19 @@
 <#
 .SYNOPSIS
-    All-in-One Windows Server Incident Response, Multi-Service IP Audit & Action-Logged Remediation Toolkit (v1.4.0)
+    All-in-One Windows Server Incident Response, Multi-Service IP Audit & Action-Logged Remediation Toolkit (v1.5.0)
 .DESCRIPTION
     Interactive CLI menu combining:
-      [1] Universal Forensics Scan   (Clean UTF-8 report, BYOVD/OSBinary-aware, RCE chains, dynamic IIS webshells)
+      [1] Universal Forensics Scan   (Clean UTF-8 report, BYOVD/User/PrivGroup audit, RCE chains, dynamic IIS webshells)
       [2] Multi-Service Inbound Audit (Clean UTF-8 report + BOM-free vFW Blocklist export across RDP/SMB/IIS/Apache/MSSQL/FTP/SSH)
-      [3] Surgical Malware Clean      (Online-safe wipe, BYOVD/RunKey/IFEO fix, MpCmdRun -WdEnable, post-start Exclusion wipe)
-      [4] Post-Remediation Audit      (10-Point PASS/WARN check incl. BYOVD, RTP, root exclusions + Client RCA Summary)
+      [3] Surgical Malware Clean      (Online-safe wipe, BYOVD/RunKey/IFEO/Defender fix + Interactive rogue user disable)
+      [4] Post-Remediation Audit      (11-Point PASS/WARN check incl. BYOVD, RTP, Local Users + Client RCA Summary)
       [5] Purge Local Report Folder   (Zero-footprint cleanup of C:\Incident_Reports)
     GitHub One-Liner:
       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "<RAW_URL>" | iex
 #>
 
 $ErrorActionPreference = "SilentlyContinue"
-$Version        = "1.4.0"
+$Version        = "1.5.0"
 $ReportDir      = "C:\Incident_Reports"
 $SessionStamp   = Get-Date -Format "yyyyMMdd_HHmmss"
 $ActionLogFile  = "$ReportDir\Incident_Action_Log_$($env:COMPUTERNAME)_$SessionStamp.txt"
@@ -196,6 +196,74 @@ function Get-SuspiciousScheduledTasks {
         $isRogueAction = ($actions -match "203\.154\.58\.|ProgramData\\\.|ProgramData\\win|ProgramData\\MyDaemon|ProgramData\\Microsoft\\EdgeUpdate\\|ProgramData\\Microsoft\\Device Stage\\|\\Windows\\Temp\\|item\.dat|ok\.dat|DataWatch\.ps1|conhoz|lsma22|wmia\.bat|iis2shell")
         $isKnownRogue -or $isRogueAction
     })
+}
+
+# Helper: Audit Local Users, Privileged Groups (Admins/RDP/Backup) & Security Events 4720/4732
+function Get-LocalUserAudit {
+    param([int]$Days = 14)
+    $since = (Get-Date).AddDays(-$Days)
+
+    # Map privileged group memberships
+    $privGroups = @("Administrators", "Remote Desktop Users", "Backup Operators")
+    $userGroups = @{}
+    foreach ($grp in $privGroups) {
+        $members = Get-LocalGroupMember -Group $grp -ErrorAction SilentlyContinue
+        foreach ($m in $members) {
+            $shortName = ($m.Name -split "\\")[-1]
+            if (-not $userGroups.ContainsKey($shortName)) {
+                $userGroups[$shortName] = New-Object System.Collections.Generic.List[string]
+            }
+            $userGroups[$shortName].Add($grp)
+        }
+    }
+
+    # Security Event 4720 (User Account Created) & 4732 (Member Added to Security-Enabled Local Group)
+    $createdUsers = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $recentEvents = New-Object System.Collections.Generic.List[PSObject]
+    $secEvs = Get-WinEvent -FilterHashtable @{LogName='Security'; Id=@(4720, 4732); StartTime=$since} -MaxEvents 200 -ErrorAction SilentlyContinue
+    foreach ($ev in $secEvs) {
+        $xml    = [xml]$ev.ToXml()
+        $target = ($xml.Event.EventData.Data | Where-Object { $_.Name -in @('TargetUserName', 'MemberName') } | Select-Object -First 1).'#text'
+        $actor  = ($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'SubjectUserName' }).'#text'
+        $grp    = if ($ev.Id -eq 4732) { ($xml.Event.EventData.Data | Where-Object { $_.Name -eq 'TargetUserName' }).'#text' } else { "-" }
+        if ($ev.Id -eq 4720 -and $target) { [void]$createdUsers.Add($target) }
+        $recentEvents.Add([PSCustomObject]@{
+            Time      = $ev.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
+            EventID   = $ev.Id
+            Action    = if ($ev.Id -eq 4720) { "UserCreated" } else { "AddedToGroup($grp)" }
+            Target    = $target
+            CreatedBy = $actor
+        })
+    }
+
+    $allUsers = @(Get-LocalUser | ForEach-Object {
+        $grps      = if ($userGroups.ContainsKey($_.Name)) { ($userGroups[$_.Name] -join ", ") } else { "-" }
+        $isBuiltin = ($_.SID.Value -match "-500$|-501$|-503$|-504$")
+        $flags     = New-Object System.Collections.Generic.List[string]
+        if ($_.Name -match '\$$') { $flags.Add("HiddenUser$") }
+        if ($_.Name -eq "Guest" -and $_.Enabled) { $flags.Add("GuestEnabled") }
+        if ($createdUsers.Contains($_.Name)) { $flags.Add("CreatedLast${Days}d(4720)") }
+        if ($_.Enabled -and (-not $isBuiltin) -and $grps -match "Administrators|Remote Desktop Users") {
+            if ($_.PasswordLastSet -and $_.PasswordLastSet -ge $since) { $flags.Add("RecentPrivPwdChange") }
+            else { $flags.Add("NonBuiltinPriv") }
+        }
+        [PSCustomObject]@{
+            Name            = $_.Name
+            Enabled         = $_.Enabled
+            SID             = $_.SID.Value
+            Groups          = $grps
+            PasswordLastSet = $_.PasswordLastSet
+            LastLogon       = $_.LastLogon
+            RiskFlag        = if ($flags.Count -gt 0) { $flags -join "; " } else { "Normal" }
+            IsHighRisk      = (($_.Name -match '\$$') -or ($_.Name -eq "Guest" -and $_.Enabled) -or ($_.Enabled -and $createdUsers.Contains($_.Name)))
+        }
+    })
+
+    return [PSCustomObject]@{
+        Users        = $allUsers
+        HighRisk     = @($allUsers | Where-Object { $_.IsHighRisk })
+        RecentEvents = @($recentEvents)
+    }
 }
 
 # ==============================================================================
@@ -381,8 +449,8 @@ function Invoke-ForensicsScan {
     Get-CimInstance -Namespace root\subscription -ClassName __EventFilter | Select-Object Name, Query | Add-FormattedBlock -Builder $sb
     Get-CimInstance -Namespace root\subscription -ClassName __EventConsumer | Select-Object Name, CommandLineTemplate, ExecutablePath | Add-FormattedBlock -Builder $sb
 
-    # [8/9] Windows Defender, Tamper Flags & Local Admin Users
-    Write-ScanStep "8/9 (88%)" "Checking Windows Defender Status, Tamper Flags, Exclusions & Local Admins..."
+    # [8/9] Windows Defender, Tamper Flags & Local User / Privileged Group Audit
+    Write-ScanStep "8/9 (88%)" "Checking Windows Defender Status, Exclusions & Local Users / Privileged Groups..."
     Get-Service -Name WinDefend, WdFilter, WdNisSvc, SecurityHealthService | Select-Object Name, Status, StartType | Add-FormattedBlock -Builder $sb -AsTable
     $defReg = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows Defender" -ErrorAction SilentlyContinue
     $mpStat = Get-MpComputerStatus -ErrorAction SilentlyContinue
@@ -396,10 +464,24 @@ function Invoke-ForensicsScan {
         $script:FindingsList.Add("Tampered Windows Defender Exclusions detected.")
         Write-ActionLog "FINDING" "Defender Exclusions found: Paths=$($mp.ExclusionPath -join ', ') | Procs=$($mp.ExclusionProcess -join ', ')"
     }
-    Get-LocalUser | Select-Object Name, Enabled, PasswordLastSet, LastLogon | Add-FormattedBlock -Builder $sb -AsTable
+
+    $userAudit = Get-LocalUserAudit -Days 14
+    [void]$sb.AppendLine("--- Local Users & Risk Assessment ---")
+    $userAudit.Users | Select-Object Name, Enabled, Groups, PasswordLastSet, LastLogon, RiskFlag | Add-FormattedBlock -Builder $sb -AsTable
+    foreach ($hr in $userAudit.HighRisk) {
+        $script:FindingsList.Add("High-Risk Local User: $($hr.Name) [$($hr.RiskFlag)] Groups=$($hr.Groups)")
+        Write-ActionLog "FINDING" "High-Risk Local User: $($hr.Name) Flag=$($hr.RiskFlag) Groups=$($hr.Groups)"
+    }
     [void]$sb.AppendLine("--- Local Administrators Group ---")
     (net localgroup Administrators) | ForEach-Object { [void]$sb.AppendLine($_) }
     [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("--- Remote Desktop Users Group ---")
+    (net localgroup "Remote Desktop Users") | ForEach-Object { [void]$sb.AppendLine($_) }
+    [void]$sb.AppendLine("")
+    if ($userAudit.RecentEvents.Count -gt 0) {
+        [void]$sb.AppendLine("--- Recent User Creation / Group Escalation Events (4720/4732 - Last 14 Days) ---")
+        $userAudit.RecentEvents | Add-FormattedBlock -Builder $sb -AsTable
+    }
 
     # [9/9] Staging Folders (Excludes Dynamics NAV Assembly Cache & Defender Platform) & Dynamic IIS Web Roots
     Write-ScanStep "9/9 (100%)" "Scanning Staging Folders & All IIS Web Roots..."
@@ -723,8 +805,8 @@ function Invoke-MalwareClean {
     Write-ActionLog "REMEDIATE" "Started Mode [3] Surgical Malware Remediation (Quarantine=$QuarantineDir, RegBackup=$RegBackupDir)."
     $rebootRequired = $false
 
-    # [1/9] Process Tree Kill (Includes Temp .cmd/.bat hosts & WinMsSvc/iis2shell)
-    Write-Host "`n[1/9 (11%)] Terminating known malicious process trees..." -ForegroundColor Cyan
+    # [1/10] Process Tree Kill (Includes Temp .cmd/.bat hosts & WinMsSvc/iis2shell)
+    Write-Host "`n[1/10 (10%)] Terminating known malicious process trees..." -ForegroundColor Cyan
     $killNameRegex = "xmrig|mshv|w6b85|w1278|winhost|agent\.exe|logon32\.exe|nxc\.exe|GodPotato|conhoz|upsupx3|lsma22|msedgewebview2|WinMsSvc|iis2shell"
     $killPathRegex = "\\ProgramData\\\.|\\ProgramData\\MyDaemon|\\ProgramData\\win|\\ProgramData\\Microsoft\\Device Stage\\|\\ProgramData\\Microsoft\\EdgeUpdate\\|\\Windows\\Temp\\svchost\.exe|\\Windows\\Temp\\conhoz\.exe|\\Windows\\Temp\\WinMsSvc\.exe|\\Windows\\inf\\aspnet\\"
     $killCmdRegex  = "203\.154\.58\.|item\.dat|ok\.dat|watchdog\.cmd|msedgewebview\.py|loader\.py|Temp\\up\.ps1|wmia\.bat|-kalive2|-enc|-EncodedCommand|\\Windows\\Temp\\[^""\s]+\.(cmd|bat)"
@@ -747,8 +829,8 @@ function Invoke-MalwareClean {
         Start-Sleep -Milliseconds 600
     }
 
-    # [2/9] Remove Malicious Scheduled Tasks (Includes EdgeUpdate sideloading spoof)
-    Write-Host "`n[2/9 (22%)] Removing malicious Scheduled Tasks (Root & Subfolders)..." -ForegroundColor Cyan
+    # [2/10] Remove Malicious Scheduled Tasks (Includes EdgeUpdate sideloading spoof)
+    Write-Host "`n[2/10 (20%)] Removing malicious Scheduled Tasks (Root & Subfolders)..." -ForegroundColor Cyan
     foreach ($task in (Get-SuspiciousScheduledTasks)) {
         $fullTask = "$($task.TaskPath)$($task.TaskName)"
         schtasks.exe /delete /tn "$fullTask" /f | Out-Null
@@ -759,8 +841,8 @@ function Invoke-MalwareClean {
         Write-Host "  -> [REMOVED TASK] $fullTask" -ForegroundColor Yellow
     }
 
-    # [3/9] Remove Malicious Windows Services (Temp\*.exe, Device Stage\svchost.exe, fake svchost)
-    Write-Host "`n[3/9 (33%)] Removing malicious Windows Services..." -ForegroundColor Cyan
+    # [3/10] Remove Malicious Windows Services (Temp\*.exe, Device Stage\svchost.exe, fake svchost)
+    Write-Host "`n[3/10 (30%)] Removing malicious Windows Services..." -ForegroundColor Cyan
     foreach ($svc in (Get-SuspiciousServices)) {
         Stop-Service -Name $svc.Name -Force
         sc.exe delete "$($svc.Name)" | Out-Null
@@ -770,8 +852,8 @@ function Invoke-MalwareClean {
         Write-Host "  -> [DELETED SERVICE] $($svc.Name)" -ForegroundColor Yellow
     }
 
-    # [4/9] Stop & Remove BYOVD Kernel Drivers from Temp / ProgramData / Public
-    Write-Host "`n[4/9 (44%)] Stopping & removing BYOVD / untrusted kernel drivers..." -ForegroundColor Cyan
+    # [4/10] Stop & Remove BYOVD Kernel Drivers from Temp / ProgramData / Public
+    Write-Host "`n[4/10 (40%)] Stopping & removing BYOVD / untrusted kernel drivers..." -ForegroundColor Cyan
     foreach ($drv in (Get-SuspiciousKernelDrivers)) {
         sc.exe stop "$($drv.DriverName)" | Out-Null
         sc.exe delete "$($drv.DriverName)" | Out-Null
@@ -789,8 +871,8 @@ function Invoke-MalwareClean {
         Write-Host "  -> [REMOVED DRIVER] $($drv.DriverName) ($($drv.Path))" -ForegroundColor Yellow
     }
 
-    # [5/9] Clean Suspicious Registry Run / RunOnce Keys (Backup First)
-    Write-Host "`n[5/9 (55%)] Cleaning suspicious Registry Run/RunOnce autoruns..." -ForegroundColor Cyan
+    # [5/10] Clean Suspicious Registry Run / RunOnce Keys (Backup First)
+    Write-Host "`n[5/10 (50%)] Cleaning suspicious Registry Run/RunOnce autoruns..." -ForegroundColor Cyan
     $badRuns = Get-SuspiciousRunKeys
     if ($badRuns.Count -gt 0) {
         reg.exe export "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" "$RegBackupDir\HKLM_Run.reg" /y 2>&1 | Out-Null
@@ -811,8 +893,8 @@ function Invoke-MalwareClean {
         }
     }
 
-    # [6/9] Quarantine Recent / Signature-Matched IIS Web Shells
-    Write-Host "`n[6/9 (66%)] Quarantining malicious IIS Web Scripts across all websites..." -ForegroundColor Cyan
+    # [6/10] Quarantine Recent / Signature-Matched IIS Web Shells
+    Write-Host "`n[6/10 (60%)] Quarantining malicious IIS Web Scripts across all websites..." -ForegroundColor Cyan
     $daysBack          = (Get-Date).AddDays(-14)
     $shellContentRegex = "Process\.Start|WScript\.Shell|cmd\.exe|powershell|FromBase64String|eval\s*\(|Request\.Files.*SaveAs"
     foreach ($wr in (Get-AllWebRoots)) {
@@ -831,8 +913,8 @@ function Invoke-MalwareClean {
         }
     }
 
-    # [7/9] Wipe Staging Folders, Payloads & Apply Decoy File Locks
-    Write-Host "`n[7/9 (77%)] Removing staging folders/files & locking decoy paths..." -ForegroundColor Cyan
+    # [7/10] Wipe Staging Folders, Payloads & Apply Decoy File Locks
+    Write-Host "`n[7/10 (70%)] Removing staging folders/files & locking decoy paths..." -ForegroundColor Cyan
     $malwareDirs = New-Object System.Collections.Generic.List[string]
     @(
         "C:\ProgramData\.com.microsoft",
@@ -918,8 +1000,8 @@ function Invoke-MalwareClean {
         }
     }
 
-    # [8/9] Restore Windows Defender FIRST (IFEO -> Policy -> MpCmdRun -WdEnable), THEN Wipe Exclusions & Enable RTP
-    Write-Host "`n[8/9 (88%)] Restoring Windows Defender, wiping Exclusions & enabling Real-Time Protection..." -ForegroundColor Cyan
+    # [8/10] Restore Windows Defender FIRST (IFEO -> Policy -> MpCmdRun -WdEnable), THEN Wipe Exclusions & Enable RTP
+    Write-Host "`n[8/10 (80%)] Restoring Windows Defender, wiping Exclusions & enabling Real-Time Protection..." -ForegroundColor Cyan
     reg.exe export "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" "$RegBackupDir\DefenderPolicy.reg" /y 2>&1 | Out-Null
     reg.exe export "HKLM\SOFTWARE\Microsoft\Windows Defender" "$RegBackupDir\DefenderMain.reg" /y 2>&1 | Out-Null
 
@@ -986,8 +1068,8 @@ function Invoke-MalwareClean {
         Write-Host "  -> [PASS] Real-Time Protection enabled." -ForegroundColor Green
     }
 
-    # [9/9] Interactive Prompt for Any Remaining Untrusted Processes
-    Write-Host "`n[9/9 (100%)] Checking for remaining unknown untrusted processes..." -ForegroundColor Cyan
+    # [9/10] Interactive Prompt for Any Remaining Untrusted Processes
+    Write-Host "`n[9/10 (90%)] Checking for remaining unknown untrusted processes..." -ForegroundColor Cyan
     $unknownProcs = Get-CimInstance Win32_Process | Where-Object {
         $_.ProcessId -ne $PID -and $_.ProcessId -gt 4 -and $_.ExecutablePath -and (Test-Path $_.ExecutablePath) -and
         (-not (Test-IsTrustedBinary -FilePath $_.ExecutablePath))
@@ -1012,6 +1094,27 @@ function Invoke-MalwareClean {
         Write-Host "  -> No remaining untrusted running processes detected." -ForegroundColor Green
     }
 
+    # [10/10] Safe Interactive Review for High-Risk Local Users (Disable Only - Never Auto-Delete)
+    Write-Host "`n[10/10 (100%)] Reviewing high-risk local user accounts (Hidden $, Guest, Recent 4720)..." -ForegroundColor Cyan
+    $userAudit = Get-LocalUserAudit -Days 14
+    if ($userAudit.HighRisk.Count -gt 0) {
+        foreach ($hr in $userAudit.HighRisk) {
+            Write-Host "  [!] High-Risk Account: $($hr.Name) | Enabled=$($hr.Enabled) | Groups=$($hr.Groups) | Flag=$($hr.RiskFlag)" -ForegroundColor Magenta
+            if ($hr.Enabled) {
+                $dis = Read-Host "      Disable account '$($hr.Name)' (safe, reversible via Enable-LocalUser)? (Y/N)"
+                if ($dis -match "^[Yy]$") {
+                    Disable-LocalUser -Name $hr.Name
+                    $msg = "Disabled high-risk local account: $($hr.Name) (Flag: $($hr.RiskFlag))"
+                    $script:ActionsList.Add($msg)
+                    Write-ActionLog "DISABLED-USER" $msg
+                    Write-Host "      -> [DISABLED USER] $($hr.Name)" -ForegroundColor Green
+                }
+            }
+        }
+    } else {
+        Write-Host "  -> No high-risk local accounts (Hidden $, Enabled Guest, or recent Event 4720) detected." -ForegroundColor Green
+    }
+
     Write-Host "`n============================================================" -ForegroundColor Cyan
     Write-Host "Quarantine Folder : $QuarantineDir" -ForegroundColor White
     Write-Host "Registry Backups  : $RegBackupDir" -ForegroundColor White
@@ -1028,7 +1131,7 @@ function Invoke-MalwareClean {
 # ==============================================================================
 function Invoke-PostCheckAudit {
     $script:AuditWarnCount = 0
-    Write-ActionLog "VERIFY" "Started Mode [4] 10-Point Post-Remediation Security Audit."
+    Write-ActionLog "VERIFY" "Started Mode [4] 11-Point Post-Remediation Security Audit."
 
     function Assert-Clean {
         param([string]$CheckName, [bool]$Condition, [string]$Details = "")
@@ -1126,8 +1229,13 @@ function Invoke-PostCheckAudit {
     $cpuLoad = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
     Assert-Clean "10. CPU Utilization (Current load: $cpuLoad%)" ($cpuLoad -lt 85) "High CPU ($cpuLoad%), check active processes."
 
+    # 11. Local Users & Privileged Groups
+    $uAudit = Get-LocalUserAudit -Days 14
+    $uDetails = ($uAudit.HighRisk | ForEach-Object { "$($_.Name) [$($_.RiskFlag)] Groups=$($_.Groups)" }) -join "; "
+    Assert-Clean "11. Local Users & Privileged Groups (No hidden $, Guest off, no rogue 4720)" ($uAudit.HighRisk.Count -eq 0) $uDetails
+
     # Append Executive Customer Incident Summary to Action Log (Clean UTF-8)
-    $finalStatus    = if ($script:AuditWarnCount -eq 0) { "CLEAN (10/10 PASS)" } else { "ACTION NEEDED ($($script:AuditWarnCount) WARN)" }
+    $finalStatus    = if ($script:AuditWarnCount -eq 0) { "CLEAN (11/11 PASS)" } else { "ACTION NEEDED ($($script:AuditWarnCount) WARN)" }
     $findingsText   = if ($script:FindingsList.Count -gt 0) { ($script:FindingsList | Select-Object -Unique | ForEach-Object { "  - $_" }) -join "`r`n" } else { "  - (See full scan report for detailed telemetry)" }
     $actionsText    = if ($script:ActionsList.Count -gt 0)  { ($script:ActionsList  | Select-Object -Unique | ForEach-Object { "  - $_" }) -join "`r`n" } else { "  - Read-only audit performed; no system files modified." }
     $attackerIPText = if ($script:AttackerIPList.Count -gt 0) { ($script:AttackerIPList | Sort-Object) -join ", " } else { "None detected in recent logs" }
@@ -1157,7 +1265,7 @@ function Invoke-PostCheckAudit {
 
     Write-Host "`n============================================================" -ForegroundColor Cyan
     if ($script:AuditWarnCount -eq 0) {
-        Write-Host "[SUMMARY: CLEAN (10/10 PASS)] System verified clean." -ForegroundColor Green
+        Write-Host "[SUMMARY: CLEAN (11/11 PASS)] System verified clean." -ForegroundColor Green
     } else {
         Write-Host "[SUMMARY: ACTION NEEDED] $($script:AuditWarnCount) check(s) flagged [WARN]. Review details above." -ForegroundColor Red
     }
@@ -1178,7 +1286,7 @@ while ($true) {
     Write-Host "  [1] Universal Forensics Scan   (Clean UTF-8 Report - Read-Only)" -ForegroundColor Green
     Write-Host "  [2] Multi-Service Inbound Audit (Clean Report + vFW List - RO)" -ForegroundColor Magenta
     Write-Host "  [3] Surgical Malware Clean      (Online-Safe Wipe & Defender)" -ForegroundColor Yellow
-    Write-Host "  [4] Post-Remediation Audit      (10-Point Check + RCA Summary)" -ForegroundColor Cyan
+    Write-Host "  [4] Post-Remediation Audit      (11-Point Check + RCA Summary)" -ForegroundColor Cyan
     Write-Host "  [5] Purge Local Report Folder   ($ReportDir)" -ForegroundColor DarkGray
     Write-Host "  [0] Exit" -ForegroundColor White
     Write-Host "============================================================" -ForegroundColor Cyan
