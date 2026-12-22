@@ -1,16 +1,16 @@
 # 🛡️ Windows Server Incident Response Toolkit (`win-IR-Toolkit.ps1`)
 
-![Version](https://img.shields.io/badge/Version-1.3.3-blue)
+![Version](https://img.shields.io/badge/Version-1.5.0-blue)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20Server%202012R2--2025-0078D6)
 ![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE)
 ![Mode](https://img.shields.io/badge/Mode-Online--Safe%20%7C%20Zero--Footprint-brightgreen)
 
-สคริปต์ All-in-One แบบ Interactive CLI สำหรับ **Senior System Engineer / SOC / Incident Responder** ใช้ตรวจสอบ วิเคราะห์ กวาดล้างมัลแวร์ และสร้างรายงานสรุปผล Incident Response / RCA บน Windows Server โดยออกแบบมาให้ทำงานแบบ **Online-Safe** (ไม่ต้องตัดสายแลน `net0` เพื่อให้ทีมงานและลูกค้าเปิด RDP ทำงานร่วมกันได้ต่อเนื่อง) พร้อมบันทึก **Action Log** อัตโนมัติและรองรับ **Zero-Footprint Cleanup** เมื่อจบงาน
+สคริปต์ All-in-One แบบ Interactive CLI สำหรับ **Senior System Engineer / SOC / Incident Responder** ใช้ตรวจสอบ วิเคราะห์ กวาดล้างมัลแวร์ และสร้างรายงานสรุปผล Incident Response / RCA บน Windows Server โดยออกแบบมาให้ทำงานแบบ **Online-Safe** (ไม่ต้องตัดสายแลน `net0` เพื่อให้ทีมงานและลูกค้าเปิด RDP ทำงานร่วมกันได้ต่อเนื่อง) พร้อมบันทึก **Action Log**, สำรอง **Registry Backup** อัตโนมัติ และรองรับ **Zero-Footprint Cleanup** เมื่อจบงาน
 
 ---
 
 ## 📑 สารบัญ
-- [จุดเด่นหลักใน v1.3.3](#-จุดเด่นหลักใน-v133)
+- [จุดเด่นหลักใน v1.5.0](#-จุดเด่นหลักใน-v150)
 - [ความต้องการของระบบ (Prerequisites)](#-ความต้องการของระบบ-prerequisites)
 - [วิธีใช้งานแบบ One-Liner](#-วิธีใช้งานแบบ-one-liner)
 - [สรุปเมนูหลัก ([0–5])](#-สรุปเมนูหลัก-05)
@@ -23,16 +23,20 @@
 
 ---
 
-## ✨ จุดเด่นหลักใน `v1.3.3`
+## ✨ จุดเด่นหลักใน `v1.5.0`
 
-- **Online-Safe Remediation:** ตัดเงื่อนไขและข้อความบังคับปิดเน็ต (`Disconnect net0`) ออกทั้งหมด รองรับการทำงานผ่าน RDP ร่วมกับลูกค้าแบบต่อเนื่อง
-- **Zero False-Positive (Proxmox / VirtIO Aware):**
-  - Whitelist ในตัวสำหรับ `qemu-ga.exe`, `blnsvr.exe` และ `vioser.exe` เฉพาะใน Path มาตรฐาน (`\Program Files\Qemu-ga\` และ `\Program Files\Virtio-Win\`) — *หากมัลแวร์ปลอมชื่อไปวางใน `Temp` จะยังคงถูกตรวจจับ*
-  - รองรับ Windows Security Catalog Signature (`IsOSBinary`) และ Authenticode Digital Signature
-  - กรองไฟล์ชั่วคราวของระบบ (`cleanmgr.exe` และสคริปต์ชั่วคราว PowerShell `*.ps1` ความยาว 8–16 ตัวอักษรใน `C:\Windows\Temp`)
-- **Multi-Service Inbound Log Hunter:** ไล่ล่า IP ผู้โจมตีจากหลายบริการในเครื่องเดียว ทั้ง RDP/SMB (Event `4625`/`4624`), IIS Web/FTP, Apache/Nginx/Tomcat, MS SQL `ERRORLOG`, FileZilla Server และ OpenSSH
+- **Local User & Privileged Group Audit (ใหม่ใน v1.5.0):**
+  - สแกน Local Users ทั้งหมดพร้อมระบุกลุ่มสิทธิ์สูง (`Administrators`, `Remote Desktop Users`, `Backup Operators`) และประเมินความเสี่ยงอัตโนมัติ
+  - ตรวจจับ **บัญชีแฝงลงท้าย `$`** (`HiddenUser$`), บัญชี **`Guest` ที่ถูกเปิดใช้งาน**, และการสร้างบัญชีใหม่/ยกระดับสิทธิ์ย้อนหลัง 14 วันผ่าน Security Event **`4720` / `4732`**
+  - รองรับการปิดบัญชีเสี่ยงแบบ **Interactive Disable** ในโหมด `[3]` (ไม่ลบ User อัตโนมัติ เพื่อกันกระทบ User จริงของลูกค้า และเปิดคืนได้ด้วย `Enable-LocalUser`)
+- **BYOVD Kernel Driver Detection & Removal (ใหม่ใน v1.4.0):** ตรวจจับ หยุด ลบ และกักกัน Kernel Driver ที่รันจาก `C:\Windows\Temp\`, `C:\ProgramData\`, `C:\Users\Public\` แม้จะมี Digital Signature แท้ (เช่น ไดรเวอร์ฆ่า AV อย่าง Zemana/TPZ)
+- **Smart Windows Defender Recovery & Post-Start Exclusion Wipe:** ลบ **IFEO Hijack** (`MsMpEng.exe`, `MpDefenderCoreService.exe`), ปลด Policy, รัน `MpCmdRun.exe -WdEnable` + ตรวจสอบความเสถียร 5 วินาที **ก่อน** กวาดล้าง Exclusions ทั้งหมด (รวม Root Drive `C:\`) และบังคับเปิด **Real-Time Protection** กลับคืน
+- **Registry Run/RunOnce Cleanup + Auto Backup:** สำรอง Registry Key ลง `C:\Incident_Reports\RegBackup_<timestamp>\` ก่อนลบ Autorun แปลกปลอม (ครอบคลุม `HKLM`, `WOW6432Node`, `HKCU` และรองรับ Path แบบ `/` และ `\`)
+- **Zero False-Positive (Proxmox / VirtIO / IIS / Defender / NAV Aware):**
+  - Whitelist ในตัวสำหรับ `qemu-ga.exe`, `blnsvr.exe`, `vioser.exe` เฉพาะใน Path มาตรฐาน (`\Program Files\Qemu-ga\` และ `\Program Files\Virtio-Win\`)
+  - กรอง IIS AppPool Temp Config (`w3wp.exe`), Whitelist `Windows Defender\Platform\`, และข้าม Dynamics NAV Assembly Cache เพื่อลด Noise ในรายงาน
+- **Online-Safe Remediation & Multi-Service Inbound Log Hunter:** ไล่ล่า IP ผู้โจมตีจาก RDP/SMB (`4625`/`4624`), IIS Web/FTP, Apache/Nginx/Tomcat, MS SQL `ERRORLOG`, FileZilla Server และ OpenSSH พร้อม Export `vFW_Blocklist_*.txt` (UTF-8 No BOM)
 - **Anti-Timestomping Web Shell Detection:** ตรวจจับ Web Shell ด้วยทั้ง Timestamp และ **Content Signature** (`Process.Start`, `WScript.Shell`, `FromBase64String`, `eval(`, `Request.Files.*SaveAs`) แม้ผู้โจมตีจะปลอมวันที่สร้างไฟล์
-- **Clean UTF-8 (No BOM) Output:** เขียนไฟล์รายงานและ Blocklist ผ่าน `System.Text.StringBuilder` ครั้งเดียว แก้ปัญหา `UTF-16LE` ผสม `UTF-8` ที่ทำให้ตัวอักษรห่างหรือแสดงผลเพี้ยนใน Notepad และรองรับการ Import เข้า **OPNsense vFW** โดยตรง
 - **Auto Action Log & Customer RCA Summary:** บันทึกทุกการกระทำพร้อม Timestamp และแนบ **Executive Summary for Customer Incident Report (RCA)** ท้ายไฟล์โดยอัตโนมัติ
 
 ---
@@ -51,10 +55,10 @@
 เปิด **PowerShell (Run as Administrator)** บนเครื่องเป้าหมายแล้วรันคำสั่ง:
 
 ```powershell
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "[https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/win-IR-Toolkit.ps1](https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/win-IR-Toolkit.ps1)" | iex
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; irm "https://raw.githubusercontent.com/Greedtik/windows-IR-Toolkit/main/win-IR-Toolkit.ps1" | iex
 ```
 
-*(กรณีทำงานในเครือข่ายปิด หรือต้องใช้ไฟล์ Offline สามารถดาวน์โหลด `win-IR-Toolkit.ps1` ไปวางไว้ชั่วคราวแล้วรันด้วย `powershell -ExecutionPolicy Bypass -File .\win-IR-Toolkit.ps1`)*
+*(กรณีทำงานในเครือข่ายปิด หรือต้องใช้ไฟล์ Offline สามารถดาวน์โหลด `win-IR-Toolkit.ps1` ไปวางไว้ชั่วคราวแล้วรันด้วย `powershell.exe -ExecutionPolicy Bypass -File .\win-IR-Toolkit.ps1`)*
 
 ---
 
@@ -62,10 +66,10 @@
 
 | ตัวเลือก | ชื่อเมนู | ประเภท | หน้าที่หลัก |
 | :---: | :--- | :---: | :--- |
-| **`[1]`** | Universal Forensics Scan | Read-Only | สแกนหลักฐานเชิงลึก 9 ขั้นตอน บันทึกเป็น Clean UTF-8 Report |
+| **`[1]`** | Universal Forensics Scan | Read-Only | สแกนหลักฐานเชิงลึก 9 ขั้นตอน (รวม BYOVD, IFEO, Local Users/4720/4732) |
 | **`[2]`** | Multi-Service Inbound Audit | Read-Only | วิเคราะห์การโจมตีขาเข้า 7 วันย้อนหลัง และ Export `vFW_Blocklist_*.txt` |
-| **`[3]`** | Surgical Malware Clean | Active Fix | กวาดล้างมัลแวร์ กักกัน Web Shell และคืนค่า Defender (Online-Safe) |
-| **`[4]`** | Post-Remediation Audit | Read-Only | ตรวจความสะอาดซ้ำ 10 จุด พร้อมสร้าง Customer RCA Summary |
+| **`[3]`** | Surgical Malware Clean | Active Fix | กวาดล้างมัลแวร์ 10 ขั้นตอน, ลบ BYOVD/RunKey/IFEO, กู้ Defender & ตรวจ User เสี่ยง |
+| **`[4]`** | Post-Remediation Audit | Read-Only | ตรวจความสะอาดซ้ำ 11 จุด พร้อมสร้าง Customer RCA Summary |
 | **`[5]`** | Purge Local Report Folder | Cleanup | ลบโฟลเดอร์ `C:\Incident_Reports` (Zero-Footprint Cleanup) |
 | **`[0]`** | Exit | System | ออกจากสคริปต์ |
 
@@ -75,15 +79,15 @@
 
 ### `[1]` Universal Forensics Scan *(Read-Only)*
 สแกนเก็บหลักฐานเชิงลึก **9 ขั้นตอน** โดยไม่แก้ไขไฟล์หรือหยุด Process ใดๆ:
-1. **Running Processes:** ตรวจหา Unsigned/Untrusted Binary, Path ต้องสงสัย (`ProgramData`, `Temp`, `Users\Public`, `Windows\Debug`, `Windows\inf`, `Windows\Fonts`) และคำสั่งเข้ารหัส (`-enc`, `FromBase64String`, `DownloadString`, `IEX`)
+1. **Running Processes:** ตรวจหา Unsigned/Untrusted Binary, Path ต้องสงสัย (`ProgramData`, `Temp`, `Users\Public`, `Windows\Debug`, `Windows\inf`, `Windows\Fonts`) และคำสั่งเข้ารหัส (`-enc`, `FromBase64String`, `DownloadString`, `IEX`) โดยกรอง IIS AppPool Config (`w3wp.exe`) และ Defender Platform ออก
 2. **RCE Parent-Child Chains:** ตรวจจับการ Spawn Process ผิดปกติจาก Web/DB Engine (`w3wp`, `sqlservr`, `mysqld`, `php-cgi`, `httpd`, `nginx`, `tomcat`, `java`) ไปยัง Shell/LOLBins (`cmd`, `powershell`, `rundll32`, `regsvr32`, `mshta`, `certutil`, `bitsadmin`, `whoami`, `net`, `curl`, `wget`)
 3. **Outbound Network Connections:** แสดงรายการ TCP Connection ขาออกไปยัง External IP พร้อมระบุชื่อ Process และ Path
-4. **Windows Services:** ตรวจหา Service ที่มี Path อยู่นอก `\Windows\` และ `\Program Files` หรือเรียกใช้ Script Interpreter
-5. **Kernel Drivers:** ตรวจสอบ Driver ที่กำลังทำงานอยู่ซึ่งไม่ได้เซ็นรับรองโดย Microsoft, Red Hat, QEMU หรือ VMware
+4. **Windows Services:** ตรวจหา Service ที่มี Path นอกมาตรฐาน, เรียก Script Interpreter, หรือปลอม `svchost.exe` นอก `System32`/`SysWOW64` (Whitelist `Windows Defender\Platform\`)
+5. **Kernel Drivers & BYOVD:** ตรวจสอบ Driver ที่ไม่ได้เซ็นรับรองโดย Microsoft/Red Hat/QEMU/VMware พร้อมแจ้งเตือน **`BYOVD-SUSPECT`** สำหรับไดรเวอร์ที่รันจาก `Temp\`, `ProgramData\`, `Users\Public\` แม้จะมี Signature แท้
 6. **Scheduled Tasks:** สแกน Task ทั้งใน Root (`\`) และ Subfolders ที่เรียกใช้ Script, IP ภายนอก หรือ Path ต้องสงสัย
-7. **Registry Run Keys & WMI Persistence:** ตรวจ `HKLM/HKCU Run & RunOnce` และ `__EventFilter` / `__EventConsumer`
-8. **Windows Defender & Local Admins:** ตรวจสอบสถานะ Service (`WinDefend`, `WdNisSvc`, `SecurityHealthService`), รายการ Exclusions ที่อาจถูกมัลแวร์แอบเพิ่ม และสมาชิกกลุ่ม `Administrators`
-9. **Staging Folders & Dynamic IIS Web Roots:** ค้นหาไฟล์ต้องสงสัยย้อนหลัง 14 วัน และดึง Physical Path ของเว็บไซต์ทั้งหมดจาก IIS มาสแกนหา Web Shell
+7. **Registry Startup Keys, Defender IFEO & WMI Persistence:** ตรวจ `HKLM/WOW6432Node/HKCU Run & RunOnce`, การทำ IFEO Hijack บน `MsMpEng.exe` และ WMI `__EventFilter` / `__EventConsumer`
+8. **Windows Defender & Local Users / Privileged Groups:** ตรวจสอบสถานะ Service (`WinDefend`, `WdFilter`, `WdNisSvc`, `SecurityHealthService`), ค่า `DisableAntiSpyware`/`DisableAntiVirus`, `RealTimeProtectionEnabled`, รายการ Exclusions, ตาราง Local Users พร้อม `RiskFlag`, สมาชิก `Administrators` & `Remote Desktop Users`, และ Security Event **`4720`/`4732`** ย้อนหลัง 14 วัน
+9. **Staging Folders & Dynamic IIS Web Roots:** ค้นหาไฟล์ต้องสงสัยย้อนหลัง 14 วัน (ข้าม Dynamics NAV Assembly Cache และ Defender Platform) และสแกนหา Web Shell ในทุก IIS Website Physical Path
 
 ### `[2]` Multi-Service Inbound Audit *(Read-Only)*
 วิเคราะห์การเชื่อมต่อและประวัติการโจมตีขาเข้าย้อนหลัง **7 วัน** เพื่อหาต้นตอและสกัด **IP ผู้โจมตี**:
@@ -96,27 +100,31 @@
 - **Output พิเศษ:** Export รายชื่อ IP ผู้โจมตีแบบไม่ซ้ำกันลงไฟล์ `vFW_Blocklist_<timestamp>.txt` (UTF-8 No BOM, บรรทัดละ 1 IP)
 
 ### `[3]` Surgical Malware Clean *(Online-Safe Active Remediation)*
-กวาดล้างมัลแวร์แบบเจาะจง **7 ขั้นตอน** พร้อมระบบกักกัน (Quarantine) เพื่อไม่ให้กระทบข้อมูลธุรกิจ:
-1. **2-Pass Process Tree Kill:** สั่ง `taskkill /F /T` ตัดวงจรมัลแวร์และ Child Process ซ้ำ 2 รอบ
-2. **Remove Rogue Scheduled Tasks:** ลบ Task มัลแวร์ทั้งชื่อเฉพาะและ Task ที่เรียก Payload ต้องสงสัย
-3. **Delete Malicious Services:** สั่ง Stop และ `sc.exe delete` Service แปลกปลอม
-4. **Quarantine IIS Web Shells:** ย้ายไฟล์ Web Shell จากทุก Web Root ไปเก็บที่ `C:\Quarantine_IR_<timestamp>\` พร้อมเปลี่ยนนามสกุลเป็น `.quarantine`
-5. **Wipe Staging Dirs & Decoy Lock:** ลบโฟลเดอร์พักไฟล์มัลแวร์และวางไฟล์หลอกแบบ `Read-Only + System + Hidden` (`Temp\svchost.exe`, `Temp\wmia.bat`, `ProgramData\MyDaemon`) เพื่อบล็อกไม่ให้มัลแวร์เขียนไฟล์ซ้ำได้ (หากไฟล์ถูกล็อกใช้งานอยู่ จะเปลี่ยนชื่อเป็น `.dead` และตั้ง `PendingFileRenameOperations` เพื่อลบอัตโนมัติตอน Reboot)
-6. **Restore Windows Defender:** ลบ Exclusion แปลกปลอมทั้งหมดและเปิด StartType ของ `WinDefend`, `WdNisSvc`, `SecurityHealthService` กลับเป็น Automatic
-7. **Interactive Unknown Process Prompt:** หากพบ Process อื่นที่ไม่มี Signature เหลืออยู่ สคริปต์จะแสดง Path และถาม **`Kill process & quarantine binary? (Y/N)`** ก่อนดำเนินการทุกครั้ง
+กวาดล้างมัลแวร์แบบเจาะจง **10 ขั้นตอน** พร้อมระบบกักกัน (Quarantine) และสำรอง Registry เพื่อไม่ให้กระทบข้อมูลธุรกิจ:
+1. **2-Pass Process Tree Kill:** สั่ง `taskkill /F /T` ตัดวงจรมัลแวร์, `WinMsSvc`/`iis2shell` และ `cmd.exe` ที่รันสคริปต์ใน `C:\Windows\Temp\` ซ้ำ 2 รอบ
+2. **Remove Rogue Scheduled Tasks:** ลบ Task มัลแวร์ รวมถึง Task ปลอมชื่อ Edge (`Microsoft Edge Update Service` ที่ชี้ไป `C:\ProgramData\Microsoft\EdgeUpdate\`)
+3. **Delete Malicious Services:** สั่ง Stop และ `sc.exe delete` Service จาก `Temp\`, `Device Stage\svchost.exe` หรือ `svchost.exe` ปลอมนอก `System32`
+4. **Stop & Remove BYOVD Kernel Drivers:** สั่ง Stop/Delete และ Quarantine ไฟล์ `.sys` ที่รันจาก `Temp\`, `ProgramData\`, `Users\Public\`
+5. **Clean Registry Run/RunOnce Keys:** สำรอง Registry Key ลง `C:\Incident_Reports\RegBackup_<timestamp>\` ก่อนลบ Autorun แปลกปลอมและ Quarantine ไฟล์เป้าหมาย
+6. **Quarantine IIS Web Shells:** ย้ายไฟล์ Web Shell จากทุก Web Root ไปเก็บที่ `C:\Quarantine_IR_<timestamp>\` พร้อมเปลี่ยนนามสกุลเป็น `.quarantine`
+7. **Wipe Staging Dirs, Temp Scripts & Decoy Lock:** ลบโฟลเดอร์ Staging (รวม Pattern ไดนามิก `ProgramData\<6-hex>\<6-hex>.ps1`, `DeviceHealth_*`, `Device Stage`, `EdgeUpdate`), ลบสคริปต์ `.bat/.cmd` แปลกปลอมใน `Windows\Temp` และวางไฟล์หลอกแบบ `Read-Only + System + Hidden` (หากไฟล์ถูกล็อกจะเปลี่ยนชื่อเป็น `.dead` และตั้ง `PendingFileRenameOperations` เพื่อลบตอน Reboot)
+8. **Restore Windows Defender, Wipe Exclusions & Enable RTP:** สำรอง Registry -> ลบ IFEO (`MsMpEng.exe`, `MpDefenderCoreService.exe`) -> ปลด Policy -> รัน `MpCmdRun.exe -WdEnable` + เช็กสถานะ `Running` หลังผ่านไป 5 วินาที -> **กวาดล้าง Exclusions ทั้งหมด (รวม `C:\`) และเปิด `DisableRealtimeMonitoring = $false`**
+9. **Interactive Unknown Process Prompt:** แสดง Path ของ Process ที่ไม่มี Signature เหลืออยู่ และถาม **`Kill process & quarantine binary? (Y/N)`** ก่อนดำเนินการ
+10. **Interactive High-Risk Local User Review:** แสดงบัญชีความเสี่ยงสูง (`HiddenUser$`, `Guest` เปิดอยู่, หรือบัญชีใหม่จาก Event `4720`) และถามยืนยัน **`Disable account? (Y/N)`** *(Disable เท่านั้น ไม่ลบถาวร)*
 
-### `[4]` Post-Remediation Audit *(10-Point Verification & RCA Summary)*
-ตรวจสอบซ้ำ **10 จุด** แสดงผล `[PASS]` สีเขียว / `[WARN]` สีแดง:
-1. Running Processes (Whitelists Proxmox/VirtIO Guest Agent)
+### `[4]` Post-Remediation Audit *(11-Point Verification & RCA Summary)*
+ตรวจสอบซ้ำ **11 จุด** แสดงผล `[PASS]` สีเขียว / `[WARN]` สีแดง:
+1. Running Processes (No malware, fake svchost, Temp script hosts, or untrusted binaries)
 2. Network Connections (C2 & Mining Pool Ports)
-3. Scheduled Tasks
-4. Windows Services
-5. Kernel Drivers
-6. Registry Run Keys
-7. Windows Defender (Running, Valid Signature, Clean Exclusions)
+3. Scheduled Tasks (No rogue root, Edge spoof, or UPnP tasks)
+4. Windows Services (No suspicious service binaries)
+5. Kernel Drivers (No unsigned or BYOVD `Temp`/`ProgramData` drivers)
+6. Registry Run Keys (`HKLM`, `WOW6432Node`, `HKCU`)
+7. Windows Defender (`Running`, `RTP=True`, `IFEO_Clean=True`, `Trusted=True`, `BadPaths=0` รวม Root Drive `C:\`, `BadProcs=0`)
 8. All IIS Web Roots (No recent or signature-matched web shells)
-9. System / Temp Folders (No active payloads or `.dead` DLLs)
+9. System/Temp & ProgramData Staging Folders
 10. CPU Utilization (`< 85%`)
+11. Local Users & Privileged Groups (No hidden `$`, `Guest` off, no rogue Event `4720`)
 
 เมื่อจบการตรวจจะสร้างบล็อก **`EXECUTIVE SUMMARY FOR CUSTOMER INCIDENT REPORT (RCA)`** ต่อท้ายไฟล์ `Incident_Action_Log_<HOSTNAME>_<timestamp>.txt` ให้ทันที
 
@@ -134,10 +142,10 @@
 [2] Inbound IP Audit     ──▶ สกัด IP ผู้โจมตี (vFW_Blocklist_*.txt) นำไปบล็อกบน OPNsense vFW
          │
          ▼
-[3] Surgical Clean       ──▶ กวาดล้างมัลแวร์ กักกัน Web Shell และคืนค่า Defender
+[3] Surgical Clean       ──▶ กวาดล้างมัลแวร์ 10 ขั้นตอน กู้ Defender และตรวจสอบ User เสี่ยง
          │                    (หากแจ้ง Reboot Required ให้ Reboot แล้วมารันข้อ [4] ต่อ)
          ▼
-[4] Post-Remediation     ──▶ ตรวจสอบให้ได้ [SUMMARY: CLEAN (10/10 PASS)] + รับสรุป RCA
+[4] Post-Remediation     ──▶ ตรวจสอบให้ได้ [SUMMARY: CLEAN (11/11 PASS)] + รับสรุป RCA
          │
          ▼
 [5] Purge Local Reports  ──▶ คัดลอกรายงานออก แล้วลบ C:\Incident_Reports + C:\Quarantine_IR_*
@@ -172,32 +180,34 @@
 
 ไฟล์ทั้งหมดถูกบันทึกไว้ที่ **`C:\Incident_Reports\`** ในรูปแบบ **UTF-8 (No BOM)**:
 
-| ชื่อไฟล์ | แหล่งที่มา | การนำไปใช้งาน |
+| ชื่อไฟล์ / โฟลเดอร์ | แหล่งที่มา | การนำไปใช้งาน |
 | :--- | :---: | :--- |
 | `Forensics_Report_<timestamp>.txt` | โหมด `[1]` | หลักฐานเชิงลึกสำหรับวิเคราะห์ Root Cause และเก็บเป็น Audit Trail |
 | `Inbound_IP_Audit_<timestamp>.txt` | โหมด `[2]` | สรุป Top Attacker IPs และ Timeline การบุกรุกย้อนหลัง 7 วัน |
 | `vFW_Blocklist_<timestamp>.txt` | โหมด `[2]` | รายชื่อ External IP บรรทัดละ 1 IP พร้อม Import เข้า OPNsense Alias |
+| `RegBackup_<timestamp>\` | โหมด `[3]` | ไฟล์ `.reg` สำรอง Run Keys และ Defender Keys สำหรับ Rollback |
 | `Incident_Action_Log_<HOST>_<timestamp>.txt` | ทุกโหมด + `[4]` | บันทึก Timestamp การทำงานทั้งหมดพร้อม **Executive Summary (RCA)** สำหรับส่งลูกค้า |
 
 ตัวอย่างผลลัพธ์เมื่อผ่านการตรวจสอบครบทุกข้อในโหมด `[4]`:
 
 ```text
-=== [MODE 4] POST-REMEDIATION SECURITY AUDIT (2026-12-15 10:15:18) ===
+=== [MODE 4] POST-REMEDIATION SECURITY AUDIT (2026-12-22 10:15:18) ===
 
 [PASS] 1. Running Processes (No malware, fake svchost, or untrusted binaries)
 [PASS] 2. Network Connections (No C2 or mining pool traffic)
-[PASS] 3. Scheduled Tasks (No rogue root or UPnP tasks)
+[PASS] 3. Scheduled Tasks (No rogue root, Edge spoof, or UPnP tasks)
 [PASS] 4. Windows Services (No suspicious service binaries)
-[PASS] 5. Kernel Drivers (All running drivers validly signed)
+[PASS] 5. Kernel Drivers (No unsigned or BYOVD Temp/ProgramData drivers)
 [PASS] 6. Registry Run Keys (No suspicious autoruns)
-[PASS] 7. Windows Defender (Running, Valid Signature, Clean Exclusions)
+[PASS] 7. Windows Defender (Running, RTP On, No IFEO, Clean Exclusions)
 [PASS] 8. All IIS Web Roots (No recent or signature-matched web shells)
-[PASS] 9. System/Temp Folders (No active malware payloads or .dead DLLs)
-[PASS] 10. CPU Utilization (Current load: 7%)
+[PASS] 9. System/Temp & Staging Folders (No active malware payloads)
+[PASS] 10. CPU Utilization (Current load: 1%)
+[PASS] 11. Local Users & Privileged Groups (No hidden $, Guest off, no rogue 4720)
 
 ============================================================
-[SUMMARY: CLEAN (10/10 PASS)] System verified clean.
-[PASS] Clean Client Incident Report & Action Log saved to: C:\Incident_Reports\Incident_Action_Log_SERVER01_20261215_100330.txt
+[SUMMARY: CLEAN (11/11 PASS)] System verified clean.
+[PASS] Clean Client Incident Report & Action Log saved to: C:\Incident_Reports\Incident_Action_Log_SERVER01_20261222_100330.txt
 ============================================================
 ```
 
@@ -216,28 +226,35 @@
      </system.webServer>
    </configuration>
    ```
-2. **เปลี่ยนรหัสผ่าน (Credential Rotation):** เปลี่ยนรหัสผ่านบัญชี Local `Administrator`, Service Account ของ IIS Application Pool และรหัสผ่านฐานข้อมูลใน Connection String ทั้งหมด
-3. **อัปเดต Windows Defender Signature:**
+2. **เปลี่ยนรหัสผ่าน (Credential Rotation):** เปลี่ยนรหัสผ่านบัญชี Local `Administrator`, บัญชี Admin/RDP อื่นๆ ที่ใช้งานจริง, Service Account ของ IIS Application Pool และรหัสผ่านฐานข้อมูลใน Connection String ทั้งหมด
+3. **อัปเดต Windows Defender Signature และสแกนซ้ำ:**
    ```powershell
    Update-MpSignature
+   Start-MpScan -ScanType QuickScan
    Get-MpComputerStatus | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated
    ```
-4. **ถ่าย Clean Snapshot บน Proxmox VE:** เก็บ Snapshot หลังยืนยันผล `10/10 PASS` เพื่อเป็นจุดกู้คืนที่สะอาด
-5. **ลบโฟลเดอร์กักกัน:** ย้ายหลักฐานที่จำเป็นออกจาก `C:\Quarantine_IR_*` แล้วลบโฟลเดอร์ออกจากเครื่องลูกค้า
+4. **ถ่าย Clean Snapshot บน Proxmox VE:** เก็บ Snapshot หลังยืนยันผล `11/11 PASS` เพื่อเป็นจุดกู้คืนที่สะอาด
+5. **จัดการโฟลเดอร์กักกัน:** หากต้องเก็บหลักฐานให้บีบอัด `C:\Quarantine_IR_*` เป็น `.zip` ใส่รหัสผ่านแล้วย้ายออกจาก VM จากนั้นลบโฟลเดอร์ออกจากเครื่องลูกค้า
 
 ---
 
 ## 📝 Changelog & FAQ
 
 ### Changelog
+- **`v1.5.0`** — เพิ่มระบบ **Local User & Privileged Group Audit** (`Get-LocalUserAudit`) ตรวจจับบัญชีแฝง `$`, `Guest` เปิดใช้งาน, กลุ่ม `Administrators`/`Remote Desktop Users`/`Backup Operators`, Event `4720`/`4732` ย้อนหลัง 14 วัน พร้อม Interactive Disable ในโหมด `[3]` และอัปเกรดโหมด `[4]` เป็น **11-Point Check**
+- **`v1.4.0`** — เพิ่มตรวจจับ/ลบ **BYOVD Kernel Drivers** ใน `Temp`/`ProgramData`, ลบ **Registry Run/RunOnce** พร้อม Auto Backup, แก้ลำดับกู้ **Windows Defender** (ลบ IFEO -> `MpCmdRun.exe -WdEnable` -> รอ 5 วิเช็กค้าง -> ลบ Exclusions รวม `C:\` -> เปิด RTP), จับ Edge Task/Service ปลอม, และลด False Positive ของ `w3wp.exe` / Defender Platform / Dynamics NAV
 - **`v1.3.3`** — ปรับเป็น Online-Safe เต็มรูปแบบ (นำเงื่อนไข/ข้อความบังคับปิดเน็ต `net0` ออกทั้งหมด)
 - **`v1.3.2`** — เพิ่ม Whitelist สำหรับ Proxmox/VirtIO Guest Agent (`qemu-ga.exe`, `blnsvr.exe`, `vioser.exe`) และกรองไฟล์ชั่วคราวใน `C:\Windows\Temp` (`cleanmgr.exe` และ `*.ps1` ของระบบ)
 - **`v1.3.1`** — แก้ปัญหา Encoding รายงานให้เป็น Clean UTF-8 (No BOM) ผ่าน `StringBuilder` และเพิ่มระบบบันทึก `Incident_Action_Log` พร้อมสรุป RCA อัตโนมัติ
 
 ### คำถามที่พบบ่อย (FAQ)
+- **Q: ทำไมโหมด `[3]` จึงเลือก Disable บัญชี User เสี่ยงแทนการลบถาวร?**  
+  **A:** เพื่อป้องกันผลกระทบต่อบัญชีระบบหรือบัญชี Admin ของลูกค้าที่อาจเพิ่งสร้างจริง (เช่น บัญชี Monitoring/NMS) การ Disable ทำให้ปลอดภัยทันทีและสามารถย้อนกลับ (Rollback) ได้ด้วยคำสั่ง `Enable-LocalUser -Name "<Username>"`
+- **Q: หากต้องการ Rollback ค่า Registry ที่โหมด `[3]` แก้ไข ต้องทำอย่างไร?**  
+  **A:** สคริปต์จะสำรองไฟล์ `.reg` ไว้ที่ `C:\Incident_Reports\RegBackup_<timestamp>\` ก่อนแก้ไขทุกครั้ง สามารถกู้คืนได้ด้วย `reg.exe import <path_to_reg_file>`
 - **Q: ทำไมโหมด `[1]` และ `[4]` ไม่แจ้งเตือน `qemu-ga.exe` และ `blnsvr.exe`?**  
   **A:** เพราะทั้งสองไฟล์เป็น Open-Source Agent มาตรฐานของ Proxmox VE / VirtIO ซึ่งอาจไม่มี Authenticode Signature ของ Microsoft สคริปต์จึงทำ Whitelist เฉพาะใน Path `\Program Files\Qemu-ga\` และ `\Program Files\Virtio-Win\` เท่านั้น
-- **Q: หลังรันโหมด `[3]` แล้วมีไฟล์ `.dead` ตกค้างอยู่ใน `Temp` ต้องทำอย่างไร?**  
-  **A:** หมายความว่าไฟล์นั้นถูก Process ของระบบล็อกไว้อยู่ สคริปต์ได้ลงทะเบียน `PendingFileRenameOperations` ไว้แล้ว เพียง **Reboot เครื่อง 1 ครั้ง** Windows จะลบไฟล์ดังกล่าวออกอัตโนมัติก่อนโหลด OS จากนั้นให้รันโหมด `[4]` เพื่อยืนยันผลซ้ำ
+- **Q: หลังรันโหมด `[3]` แล้วมีไฟล์ `.dead` ตกค้างหรือ BYOVD Driver ถูกล็อก ต้องทำอย่างไร?**  
+  **A:** หมายความว่าไฟล์หรือไดรเวอร์นั้นถูก Kernel/Process ล็อกอยู่ สคริปต์ได้ลงทะเบียนลบตอนเปิดเครื่องไว้แล้ว เพียง **Reboot เครื่อง 1 ครั้ง** แล้วรันโหมด `[4]` เพื่อยืนยันผลซ้ำ
 - **Q: สคริปต์นี้ส่งข้อมูลออกไปยังเซิร์ฟเวอร์ภายนอกหรือไม่?**  
   **A:** **ไม่ส่งครับ** ทุกการสแกน วิเคราะห์ และเขียนรายงานเกิดขึ้นแบบ Local ภายในเครื่องเป้าหมายเท่านั้น (`C:\Incident_Reports\`) และสามารถลบทิ้งทั้งหมดได้ทันทีด้วยเมนู `[5]`
